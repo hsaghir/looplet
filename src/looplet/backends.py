@@ -2271,15 +2271,271 @@ def _is_lost_previous_response_error(exc: BaseException) -> bool:
     )
 
 
+def _event_field(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+class _ResponsesStreamAssembler:
+    """Sans-I/O event accumulator shared by sync and async Responses API streams."""
+
+    def __init__(
+        self,
+        *,
+        on_chunk: Callable[[str, int], None] | None = None,
+        on_tool_call: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self._on_chunk = on_chunk
+        self._on_tool_call = on_tool_call
+        self._text_parts: list[str] = []
+        self._reasoning_parts: list[str] = []
+        self._refusal_parts: list[str] = []
+        self._chunk_index = 0
+        self._tool_entries: dict[int, dict[str, Any]] = {}
+        self._id_to_index: dict[str, int] = {}
+        self._emitted_indices: set[int] = set()
+        self._ordered_tool_blocks: list[dict[str, Any]] = []
+        self.final_response: Any = None
+        self.stop_reason: str | None = None
+        self.has_emitted = False
+
+    def _emit_tool_index(self, idx: int) -> None:
+        if idx in self._emitted_indices:
+            return
+        self._emitted_indices.add(idx)
+        block = _finalize_streamed_tool_entry(self._tool_entries[idx])
+        self._ordered_tool_blocks.append(block)
+        self.has_emitted = True
+        if self._on_tool_call is not None:
+            self._on_tool_call({**block, "index": len(self._ordered_tool_blocks) - 1})
+
+    def _resolve_tool_index(self, event: Any) -> int:
+        out_idx = _event_field(event, "output_index")
+        if isinstance(out_idx, int):
+            return out_idx
+        item_id = _event_field(event, "item_id")
+        if isinstance(item_id, str) and item_id in self._id_to_index:
+            return self._id_to_index[item_id]
+        return 0
+
+    def feed(self, event: Any) -> str | None:
+        """Process one Responses SSE event and return any emitted text delta."""
+        etype = _event_field(event, "type")
+        if etype == "response.output_text.delta":
+            delta = _event_field(event, "delta")
+            if isinstance(delta, str) and delta:
+                self._text_parts.append(delta)
+                self.has_emitted = True
+                if self._on_chunk is not None:
+                    self._on_chunk(delta, self._chunk_index)
+                self._chunk_index += 1
+                return delta
+            return None
+        if etype == "response.refusal.delta":
+            delta = _event_field(event, "delta")
+            if isinstance(delta, str) and delta:
+                self._refusal_parts.append(delta)
+            return None
+        if etype in {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
+            delta = _event_field(event, "delta")
+            if isinstance(delta, str) and delta:
+                self._reasoning_parts.append(delta)
+            return None
+        if etype == "response.output_item.added":
+            item = _event_field(event, "item")
+            if _event_field(item, "type") == "function_call":
+                out_idx = _event_field(event, "output_index")
+                if not isinstance(out_idx, int):
+                    out_idx = len(self._tool_entries)
+                item_id = _event_field(item, "id") or ""
+                call_id = _event_field(item, "call_id") or item_id or ""
+                name = _event_field(item, "name") or ""
+                args = _event_field(item, "arguments") or ""
+                entry = self._tool_entries.setdefault(
+                    out_idx, {"id": str(call_id), "name": str(name), "arg_parts": []}
+                )
+                if call_id:
+                    entry["id"] = str(call_id)
+                if name:
+                    entry["name"] = str(name)
+                if isinstance(args, str) and args:
+                    entry["arg_parts"].append(args)
+                if isinstance(item_id, str) and item_id:
+                    self._id_to_index[item_id] = out_idx
+            return None
+        if etype == "response.function_call_arguments.delta":
+            out_idx = self._resolve_tool_index(event)
+            item_id = _event_field(event, "item_id")
+            entry = self._tool_entries.setdefault(
+                out_idx, {"id": str(item_id or ""), "name": "", "arg_parts": []}
+            )
+            delta = _event_field(event, "delta")
+            if isinstance(delta, str) and delta:
+                entry["arg_parts"].append(delta)
+            return None
+        if etype == "response.function_call_arguments.done":
+            out_idx = self._resolve_tool_index(event)
+            item_id = _event_field(event, "item_id")
+            entry = self._tool_entries.setdefault(
+                out_idx, {"id": str(item_id or ""), "name": "", "arg_parts": []}
+            )
+            name = _event_field(event, "name")
+            if isinstance(name, str) and name and not entry["name"]:
+                entry["name"] = name
+            full_args = _event_field(event, "arguments")
+            if isinstance(full_args, str) and full_args and not entry["arg_parts"]:
+                entry["arg_parts"] = [full_args]
+            return None
+        if etype == "response.output_item.done":
+            item = _event_field(event, "item")
+            if _event_field(item, "type") == "function_call":
+                out_idx = _event_field(event, "output_index")
+                if not isinstance(out_idx, int):
+                    out_idx = len(self._tool_entries)
+                call_id = _event_field(item, "call_id") or _event_field(item, "id") or ""
+                name = _event_field(item, "name") or ""
+                raw_args = _event_field(item, "arguments")
+                entry = self._tool_entries.setdefault(
+                    out_idx, {"id": str(call_id), "name": str(name), "arg_parts": []}
+                )
+                if call_id:
+                    entry["id"] = str(call_id)
+                if name:
+                    entry["name"] = str(name)
+                if isinstance(raw_args, str) and raw_args:
+                    entry["arg_parts"] = [raw_args]
+                self._emit_tool_index(out_idx)
+            return None
+        if etype in {"response.completed", "response.incomplete", "response.failed"}:
+            resp = _event_field(event, "response")
+            if resp is not None:
+                self.final_response = resp
+            if etype == "response.incomplete":
+                self.stop_reason = "incomplete"
+            elif etype == "response.failed":
+                err = _event_field(resp, "error")
+                msg = _event_field(err, "message") or "Responses stream failed"
+                raise RuntimeError(str(msg))
+            return None
+        if etype in {"response.error", "error"}:
+            msg = _event_field(event, "message") or "Responses stream error"
+            raise RuntimeError(str(msg))
+        return None
+
+    def _accumulated_blocks(self) -> list[dict[str, Any]]:
+        blocks: list[dict[str, Any]] = []
+        if self._reasoning_parts:
+            blocks.append({"type": "reasoning", "text": "".join(self._reasoning_parts)})
+        if self._refusal_parts:
+            blocks.append({"type": "refusal", "refusal": "".join(self._refusal_parts)})
+        if self._text_parts:
+            blocks.append({"type": "text", "text": "".join(self._text_parts)})
+        blocks.extend(self._ordered_tool_blocks)
+        return blocks
+
+    def finish(self) -> tuple[list[dict[str, Any]], str | None, Any]:
+        if self.final_response is not None:
+            blocks = _responses_output_to_blocks(self.final_response)
+            if not blocks:
+                blocks = self._accumulated_blocks()
+            return blocks, self.stop_reason, self.final_response
+        if (
+            self._tool_entries
+            and len(self._emitted_indices) < len(self._tool_entries)
+            and self.stop_reason is None
+        ):
+            self.stop_reason = "incomplete"
+        elif self.stop_reason is None:
+            self.stop_reason = "tool_use" if self._ordered_tool_blocks else "stop"
+        return self._accumulated_blocks(), self.stop_reason, None
+
+    def partial_snapshot(self) -> tuple[list[dict[str, Any]], Any]:
+        blocks = self._accumulated_blocks()
+        for idx in sorted(self._tool_entries):
+            if idx in self._emitted_indices:
+                continue
+            entry = self._tool_entries[idx]
+            blocks.append(
+                {
+                    "type": "incomplete_tool_use",
+                    "id": entry["id"],
+                    "name": entry["name"],
+                    "partial_arguments": "".join(entry["arg_parts"]),
+                }
+            )
+        return blocks, self.final_response
+
+
+async def _close_async_stream(stream_resp: Any) -> None:
+    if stream_resp is None:
+        return
+    import inspect
+
+    close_fn: Any = getattr(stream_resp, "aclose", None) or getattr(stream_resp, "close", None)
+    if callable(close_fn):
+        res = close_fn()
+        if inspect.isawaitable(res):
+            await res
+
+
+def _consume_responses_stream(
+    stream_resp: Any,
+    *,
+    on_chunk: Callable[[str, int], None] | None = None,
+    on_tool_call: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[list[dict[str, Any]], str | None, Any, bool]:
+    assembler = _ResponsesStreamAssembler(on_chunk=on_chunk, on_tool_call=on_tool_call)
+    try:
+        for event in stream_resp:
+            assembler.feed(event)
+    except BaseException as exc:
+        partial_blocks, partial_resp = assembler.partial_snapshot()
+        _attach_stream_partial_state(exc, partial_blocks, partial_resp)
+        try:
+            setattr(exc, "_looplet_stream_emitted", assembler.has_emitted)  # noqa: B010
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    blocks, stop_reason, final_response = assembler.finish()
+    return blocks, stop_reason, final_response, assembler.has_emitted
+
+
+async def _consume_responses_stream_async(
+    stream_resp: Any,
+    *,
+    on_chunk: Callable[[str, int], None] | None = None,
+    on_tool_call: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[list[dict[str, Any]], str | None, Any, bool]:
+    assembler = _ResponsesStreamAssembler(on_chunk=on_chunk, on_tool_call=on_tool_call)
+    try:
+        async for event in stream_resp:
+            assembler.feed(event)
+    except BaseException as exc:
+        partial_blocks, partial_resp = assembler.partial_snapshot()
+        _attach_stream_partial_state(exc, partial_blocks, partial_resp)
+        try:
+            setattr(exc, "_looplet_stream_emitted", assembler.has_emitted)  # noqa: B010
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    blocks, stop_reason, final_response = assembler.finish()
+    return blocks, stop_reason, final_response, assembler.has_emitted
+
+
 class OpenAIResponsesBackend(_ConversationBackend):
     """Sync LLM backend for the OpenAI Responses API (``/v1/responses``).
 
     Supports stateful server-side chaining via ``previous_response_id``,
     automatic stateless transcript replay fallback on expired server state,
-    native function tool calling, and multimodal ``input_image`` inputs.
+    native function tool calling, token/tool streaming, and multimodal
+    ``input_image`` inputs.
     """
 
     _provider = "openai"
+    stream_in_loop = True
 
     def __init__(
         self,
@@ -2576,6 +2832,171 @@ class OpenAIResponsesBackend(_ConversationBackend):
         self._commit_responses_cursor(cursor_state, getattr(response, "id", None), text=text)
         return text
 
+    def stream(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int | None = None,
+        system_prompt: str = "",
+        temperature: float | None = None,
+        images: list[str] | None = None,
+    ) -> Generator[str, None, None]:
+        """Yield text deltas as they arrive from the Responses API."""
+        kwargs, cursor_state = self._build_responses_kwargs(
+            prompt,
+            tools=None,
+            max_tokens=max_tokens,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            images=images,
+        )
+        kwargs["stream"] = True
+        self._prepare_and_begin(kwargs)
+        try:
+            stream_resp = self._request_client().responses.create(**kwargs)
+        except Exception as exc:
+            if self._recover_lost_previous_response(kwargs, exc):
+                kwargs, cursor_state = self._build_responses_kwargs(
+                    prompt,
+                    tools=None,
+                    max_tokens=max_tokens,
+                    system_prompt=system_prompt,
+                    temperature=temperature,
+                    images=images,
+                    stateless=True,
+                )
+                kwargs["stream"] = True
+                self._prepare_and_begin(kwargs)
+                stream_resp = self._request_client().responses.create(**kwargs)
+            else:
+                raise
+        chunks: list[str] = []
+        final_response: Any = None
+        stop_reason: str | None = None
+        try:
+            for event in stream_resp:
+                etype = _event_field(event, "type")
+                if etype == "response.output_text.delta":
+                    delta = _event_field(event, "delta")
+                    if isinstance(delta, str) and delta:
+                        chunks.append(delta)
+                        yield delta
+                elif etype in {"response.completed", "response.incomplete", "response.failed"}:
+                    resp = _event_field(event, "response")
+                    if resp is not None:
+                        final_response = resp
+                    if etype == "response.incomplete":
+                        stop_reason = "incomplete"
+                    elif etype == "response.failed":
+                        err = _event_field(resp, "error")
+                        msg = _event_field(err, "message") or "Responses stream failed"
+                        raise RuntimeError(str(msg))
+                elif etype in {"response.error", "error"}:
+                    msg = _event_field(event, "message") or "Responses stream error"
+                    raise RuntimeError(str(msg))
+            if final_response is not None:
+                _capture_response(self, final_response)
+            elif stop_reason is not None:
+                self.last_stop_reason = stop_reason
+            else:
+                self.last_stop_reason = "stop"
+            text = "".join(chunks)
+            self._commit_responses_cursor(
+                cursor_state, _event_field(final_response, "id"), text=text
+            )
+        finally:
+            close = getattr(stream_resp, "close", None)
+            if close is not None:
+                close()
+
+    def _record_responses_stream_error(self, exc: BaseException) -> None:
+        partial_chunk = getattr(exc, "_looplet_partial_chunk", None)
+        partial_blocks = getattr(exc, "_looplet_partial_blocks", None)
+        if partial_chunk is not None:
+            _capture_response(self, partial_chunk)
+        if partial_chunk is not None or partial_blocks:
+            self.last_stop_reason = "stream_error"
+            _record_response_capture(self.last_response, "stream_error", self.last_usage)
+
+    def stream_with_tools(
+        self,
+        prompt: str,
+        *,
+        tools: list[dict[str, Any]],
+        max_tokens: int | None = None,
+        system_prompt: str = "",
+        temperature: float | None = None,
+        images: list[str] | None = None,
+        cache_breakpoints: list[Any] | None = None,
+        on_chunk: Callable[[str, int], None] | None = None,
+        on_tool_call: Callable[[dict[str, Any]], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Stream text deltas and completed function_call items from Responses."""
+        del cache_breakpoints
+        kwargs, cursor_state = self._build_responses_kwargs(
+            prompt,
+            tools=tools,
+            max_tokens=max_tokens,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            images=images,
+        )
+        kwargs["stream"] = True
+        self._prepare_and_begin(kwargs)
+        stream_resp: Any = None
+        try:
+            stream_resp = self._request_client().responses.create(**kwargs)
+            blocks, stop_reason, final_response, _ = _consume_responses_stream(
+                stream_resp, on_chunk=on_chunk, on_tool_call=on_tool_call
+            )
+        except BaseException as exc:
+            if (
+                isinstance(exc, Exception)
+                and not getattr(exc, "_looplet_stream_emitted", False)
+                and self._recover_lost_previous_response(kwargs, exc)
+            ):
+                close = getattr(stream_resp, "close", None)
+                if close is not None:
+                    close()
+                kwargs, cursor_state = self._build_responses_kwargs(
+                    prompt,
+                    tools=tools,
+                    max_tokens=max_tokens,
+                    system_prompt=system_prompt,
+                    temperature=temperature,
+                    images=images,
+                    stateless=True,
+                )
+                kwargs["stream"] = True
+                self._prepare_and_begin(kwargs)
+                stream_resp = self._request_client().responses.create(**kwargs)
+                try:
+                    blocks, stop_reason, final_response, _ = _consume_responses_stream(
+                        stream_resp, on_chunk=on_chunk, on_tool_call=on_tool_call
+                    )
+                except BaseException as retry_exc:
+                    self._record_responses_stream_error(retry_exc)
+                    raise
+                finally:
+                    close = getattr(stream_resp, "close", None)
+                    if close is not None:
+                        close()
+            else:
+                self._record_responses_stream_error(exc)
+                raise
+        finally:
+            close = getattr(stream_resp, "close", None)
+            if close is not None:
+                close()
+        if final_response is not None:
+            _capture_response(self, final_response)
+        elif stop_reason is not None:
+            self.last_stop_reason = stop_reason
+        self._commit_responses_cursor(
+            cursor_state, _event_field(final_response, "id"), blocks=blocks
+        )
+        return blocks
+
     def generate_with_tools(
         self,
         prompt: str,
@@ -2585,7 +3006,23 @@ class OpenAIResponsesBackend(_ConversationBackend):
         system_prompt: str = "",
         temperature: float | None = None,
         images: list[str] | None = None,
+        cache_breakpoints: list[Any] | None = None,
+        on_chunk: Callable[[str, int], None] | None = None,
+        on_tool_call: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[dict[str, Any]]:
+        if on_chunk is not None or on_tool_call is not None:
+            return self.stream_with_tools(
+                prompt,
+                tools=tools,
+                max_tokens=max_tokens,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                images=images,
+                cache_breakpoints=cache_breakpoints,
+                on_chunk=on_chunk,
+                on_tool_call=on_tool_call,
+            )
+        del cache_breakpoints
         kwargs, cursor_state = self._build_responses_kwargs(
             prompt,
             tools=tools,
@@ -2699,6 +3136,154 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         self._commit_responses_cursor(cursor_state, getattr(response, "id", None), text=text)
         return text
 
+    async def stream(  # type: ignore[override]
+        self,
+        prompt: str,
+        *,
+        max_tokens: int | None = None,
+        system_prompt: str = "",
+        temperature: float | None = None,
+        images: list[str] | None = None,
+    ) -> AsyncGenerator[str, None]:
+        """Yield text deltas asynchronously from the Responses API."""
+        kwargs, cursor_state = self._build_responses_kwargs(
+            prompt,
+            tools=None,
+            max_tokens=max_tokens,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            images=images,
+        )
+        kwargs["stream"] = True
+        self._prepare_and_begin(kwargs)
+        try:
+            stream_resp = await self._request_client().responses.create(**kwargs)
+        except Exception as exc:
+            if self._recover_lost_previous_response(kwargs, exc):
+                kwargs, cursor_state = self._build_responses_kwargs(
+                    prompt,
+                    tools=None,
+                    max_tokens=max_tokens,
+                    system_prompt=system_prompt,
+                    temperature=temperature,
+                    images=images,
+                    stateless=True,
+                )
+                kwargs["stream"] = True
+                self._prepare_and_begin(kwargs)
+                stream_resp = await self._request_client().responses.create(**kwargs)
+            else:
+                raise
+        chunks: list[str] = []
+        final_response: Any = None
+        stop_reason: str | None = None
+        try:
+            async for event in stream_resp:
+                etype = _event_field(event, "type")
+                if etype == "response.output_text.delta":
+                    delta = _event_field(event, "delta")
+                    if isinstance(delta, str) and delta:
+                        chunks.append(delta)
+                        yield delta
+                elif etype in {"response.completed", "response.incomplete", "response.failed"}:
+                    resp = _event_field(event, "response")
+                    if resp is not None:
+                        final_response = resp
+                    if etype == "response.incomplete":
+                        stop_reason = "incomplete"
+                    elif etype == "response.failed":
+                        err = _event_field(resp, "error")
+                        msg = _event_field(err, "message") or "Responses stream failed"
+                        raise RuntimeError(str(msg))
+                elif etype in {"response.error", "error"}:
+                    msg = _event_field(event, "message") or "Responses stream error"
+                    raise RuntimeError(str(msg))
+            if final_response is not None:
+                _capture_response(self, final_response)
+            elif stop_reason is not None:
+                self.last_stop_reason = stop_reason
+            else:
+                self.last_stop_reason = "stop"
+            text = "".join(chunks)
+            self._commit_responses_cursor(
+                cursor_state, _event_field(final_response, "id"), text=text
+            )
+        finally:
+            await _close_async_stream(stream_resp)
+
+    async def stream_with_tools(  # type: ignore[override]
+        self,
+        prompt: str,
+        *,
+        tools: list[dict[str, Any]],
+        max_tokens: int | None = None,
+        system_prompt: str = "",
+        temperature: float | None = None,
+        images: list[str] | None = None,
+        cache_breakpoints: list[Any] | None = None,
+        on_chunk: Callable[[str, int], None] | None = None,
+        on_tool_call: Callable[[dict[str, Any]], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Stream text deltas and completed function_call items asynchronously."""
+        del cache_breakpoints
+        kwargs, cursor_state = self._build_responses_kwargs(
+            prompt,
+            tools=tools,
+            max_tokens=max_tokens,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            images=images,
+        )
+        kwargs["stream"] = True
+        self._prepare_and_begin(kwargs)
+        stream_resp: Any = None
+        try:
+            stream_resp = await self._request_client().responses.create(**kwargs)
+            blocks, stop_reason, final_response, _ = await _consume_responses_stream_async(
+                stream_resp, on_chunk=on_chunk, on_tool_call=on_tool_call
+            )
+        except BaseException as exc:
+            if (
+                isinstance(exc, Exception)
+                and not getattr(exc, "_looplet_stream_emitted", False)
+                and self._recover_lost_previous_response(kwargs, exc)
+            ):
+                await _close_async_stream(stream_resp)
+                kwargs, cursor_state = self._build_responses_kwargs(
+                    prompt,
+                    tools=tools,
+                    max_tokens=max_tokens,
+                    system_prompt=system_prompt,
+                    temperature=temperature,
+                    images=images,
+                    stateless=True,
+                )
+                kwargs["stream"] = True
+                self._prepare_and_begin(kwargs)
+                stream_resp = await self._request_client().responses.create(**kwargs)
+                try:
+                    blocks, stop_reason, final_response, _ = await _consume_responses_stream_async(
+                        stream_resp, on_chunk=on_chunk, on_tool_call=on_tool_call
+                    )
+                except BaseException as retry_exc:
+                    self._record_responses_stream_error(retry_exc)
+                    raise
+                finally:
+                    await _close_async_stream(stream_resp)
+            else:
+                self._record_responses_stream_error(exc)
+                raise
+        finally:
+            await _close_async_stream(stream_resp)
+        if final_response is not None:
+            _capture_response(self, final_response)
+        elif stop_reason is not None:
+            self.last_stop_reason = stop_reason
+        self._commit_responses_cursor(
+            cursor_state, _event_field(final_response, "id"), blocks=blocks
+        )
+        return blocks
+
     async def generate_with_tools(  # type: ignore[override]
         self,
         prompt: str,
@@ -2708,7 +3293,23 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         system_prompt: str = "",
         temperature: float | None = None,
         images: list[str] | None = None,
+        cache_breakpoints: list[Any] | None = None,
+        on_chunk: Callable[[str, int], None] | None = None,
+        on_tool_call: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[dict[str, Any]]:
+        if on_chunk is not None or on_tool_call is not None:
+            return await self.stream_with_tools(
+                prompt,
+                tools=tools,
+                max_tokens=max_tokens,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                images=images,
+                cache_breakpoints=cache_breakpoints,
+                on_chunk=on_chunk,
+                on_tool_call=on_tool_call,
+            )
+        del cache_breakpoints
         kwargs, cursor_state = self._build_responses_kwargs(
             prompt,
             tools=tools,

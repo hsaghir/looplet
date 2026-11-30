@@ -22,7 +22,6 @@ from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
 from looplet._backend_contract import TerminalLLMError
-from looplet._backend_contract import attempt_limit as _attempt_limit
 from looplet.native_tools import NativeToolPolicy, NativeToolUnsupportedError
 
 logger = logging.getLogger(__name__)
@@ -464,263 +463,32 @@ def llm_call_with_retry(
     if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
         return LLMResult(None, RuntimeError("cancelled before LLM call"))
 
-    policy = native_policy or NativeToolPolicy()
-    if (
-        tools is not None
-        and policy.enabled
-        and not policy.demoted
-        and not policy.should_use(llm, tools)
-    ):
-        return LLMResult(
-            None,
-            NativeToolUnsupportedError(
-                "Backend does not support native tool calls; set use_native_tools=False "
-                "to explicitly use JSON-text tool calls"
-            ),
-            native_requested=True,
-        )
-    use_native = policy.should_use(llm, tools)
-    attempt_limit = _attempt_limit(llm, max_retries)
-    last_error: Exception | None = None
-    native_attempted = False
-    recovery: _NativeTurnRecovery | None = None
-    for attempt in range(attempt_limit):
-        # Re-check cancellation between retries - a long backoff could span it.
-        if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
-            return LLMResult(None, RuntimeError("cancelled during retry backoff"))
-        if attempt > 0 and on_stream_reset is not None:
-            on_stream_reset()
-        try:
-            if use_native:
-                native_attempted = True
-                call = llm.generate_with_tools
-                # Build unified kwargs: base params + generate_kwargs overrides
-                call_kwargs: dict[str, Any] = {
-                    "tools": tools,
-                    "max_tokens": max_tokens,
-                    "system_prompt": system_prompt,
-                    "temperature": temperature,
-                }
-                # generate_kwargs can override any of the above
-                if generate_kwargs:
-                    for k, v in generate_kwargs.items():
-                        if _accepts_kwarg(call, k):
-                            call_kwargs[k] = v
-                if cancel_token is not None and _backend_accepts_cancel_token(
-                    llm, "generate_with_tools"
-                ):
-                    call_kwargs["cancel_token"] = cancel_token
-                if cache_breakpoints and _accepts_kwarg(call, "cache_breakpoints"):
-                    call_kwargs["cache_breakpoints"] = cache_breakpoints
-                if on_chunk is not None and _accepts_kwarg(call, "on_chunk"):
-                    call_kwargs["on_chunk"] = on_chunk
-                if on_tool_call is not None and _accepts_kwarg(call, "on_tool_call"):
-                    call_kwargs["on_tool_call"] = on_tool_call
-                if recovery is None:
-                    recovery = _NativeTurnRecovery(llm, max_continuations)
-                recovery.begin_call(prompt)
-                blocks = call(prompt, **call_kwargs)
-                recovery.observe_usage(llm, blocks)
-                stop = getattr(llm, "last_stop_reason", None)
-                while stop == "max_tokens":
-                    if on_stream_reset is not None and on_stream_reset() is False:
-                        break
-                    if should_continue is not None and not should_continue():
-                        break
-                    if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
-                        raise TerminalLLMError(
-                            "Native recovery cancelled", termination_reason="cancelled"
-                        )
-                    next_options = recovery.restart_options(call_kwargs)
-                    if next_options is None:
-                        break
-                    call_kwargs = next_options
-                    recovery.begin_call(prompt)
-                    blocks = call(prompt, **call_kwargs)
-                    recovery.observe_usage(llm, blocks)
-                    stop = getattr(llm, "last_stop_reason", None)
-                return recovery.finish(_native_llm_result(blocks, stop, recovery.continuations))
-            stream_fn: Any = (
-                getattr(llm, "stream", None)
-                if on_chunk is not None and getattr(llm, "stream_in_loop", True)
-                else None
-            )
-            if callable(stream_fn) and on_chunk is not None:
-                stream_kwargs: dict[str, Any] = {
-                    "max_tokens": max_tokens,
-                    "system_prompt": system_prompt,
-                    "temperature": temperature,
-                }
-                if generate_kwargs:
-                    for k, v in generate_kwargs.items():
-                        if _accepts_kwarg(stream_fn, k):
-                            stream_kwargs[k] = v
-                if cancel_token is not None and _backend_accepts_cancel_token(llm, "stream"):
-                    stream_kwargs["cancel_token"] = cancel_token
-                if cache_breakpoints and _accepts_kwarg(stream_fn, "cache_breakpoints"):
-                    stream_kwargs["cache_breakpoints"] = cache_breakpoints
-                chunks: list[str] = []
-                stream_iter: Any = stream_fn(prompt, **stream_kwargs)
-                for idx, chunk in enumerate(stream_iter):
-                    if isinstance(chunk, str) and chunk:
-                        on_chunk(chunk, idx)
-                        chunks.append(chunk)
-                text = "".join(chunks)
-                call = llm.generate
-                call_kwargs = stream_kwargs
-            else:
-                call = llm.generate
-                call_kwargs = {
-                    "max_tokens": max_tokens,
-                    "system_prompt": system_prompt,
-                    "temperature": temperature,
-                }
-                if generate_kwargs:
-                    for k, v in generate_kwargs.items():
-                        if _accepts_kwarg(call, k):
-                            call_kwargs[k] = v
-                if cancel_token is not None and _backend_accepts_cancel_token(llm, "generate"):
-                    call_kwargs["cancel_token"] = cancel_token
-                if cache_breakpoints and _accepts_kwarg(call, "cache_breakpoints"):
-                    call_kwargs["cache_breakpoints"] = cache_breakpoints
-                text = call(prompt, **call_kwargs)
-            raw_usage = getattr(llm, "last_usage", None)
-            first_usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
-            text_calls = [{"usage": first_usage}]
-            text_usage: dict[str, Any] = {
-                key: value
-                for key, value in first_usage.items()
-                if isinstance(value, (int, float)) and not isinstance(value, bool)
-            }
-            stop = getattr(llm, "last_stop_reason", None)
-            # Budget-aware turn continuation: if the backend reports the
-            # generation was cut off at ``max_tokens`` and the caller
-            # opted in, re-prompt up to ``max_continuations`` times and
-            # concatenate. Each continuation call carries the same
-            # system prompt + a thin "continue" hint appending prior
-            # output so the model picks up mid-thought. Total token cost
-            # grows linearly with ``max_continuations``; keep that bound
-            # small (1–3) in production.
-            _cont = 0
-            _acc_text: str = text if isinstance(text, str) else ""
-            while (
-                max_continuations > 0
-                and _cont < max_continuations
-                and stop == "max_tokens"
-                and isinstance(_acc_text, str)
-            ):
-                if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
-                    break
-                _cont_prompt = (
-                    prompt
-                    + "\n\n[assistant partial output so far]\n"
-                    + _acc_text
-                    + "\n\n[continue from exactly where you left off; "
-                    "do not repeat any prior text]"
-                )
-                # Reuse the same call_kwargs for continuations (same
-                # temperature, system_prompt, generate_kwargs overrides)
-                _cont_kwargs = dict(call_kwargs)
-                more = call(
-                    _cont_prompt,
-                    **_cont_kwargs,
-                )
-                if not isinstance(more, str):
-                    break
-                cont_raw = getattr(llm, "last_usage", None)
-                cont_usage = dict(cont_raw) if isinstance(cont_raw, dict) else {}
-                text_calls.append({"usage": cont_usage})
-                for key, value in cont_usage.items():
-                    if isinstance(value, (int, float)) and not isinstance(value, bool):
-                        text_usage[key] = text_usage.get(key, 0) + value
-                _acc_text = _acc_text + more
-                stop = getattr(llm, "last_stop_reason", None)
-                _cont += 1
-            final_text: Any = _acc_text if _cont > 0 else text
-            return LLMResult(
-                final_text,
-                stop_reason=stop,
-                continuations=_cont,
-                native_requested=bool(tools is not None and policy.enabled),
-                native_attempted=native_attempted,
-                native_succeeded=False,
-                usage=text_usage or None,
-                model_calls=text_calls,
-            )
-        except Exception as e:
-            last_error = e
-            if getattr(e, "request_started", None) is False:
-                if recovery is not None:
-                    recovery.calls -= 1
-                    recovery.model_calls.pop()
-                    return recovery.finish(LLMResult(None, e))
-                return LLMResult(None, e, calls=0)
-            if recovery is not None and (
-                _is_terminal_llm_error(e)
-                or attempt >= attempt_limit - 1
-                or (on_stream_reset is not None and on_stream_reset() is False)
-            ):
-                return recovery.finish(
-                    LLMResult(None, e, native_requested=True, native_attempted=True)
-                )
-            if isinstance(e, TerminalLLMError):
-                logger.warning("Backend stopped (not retrying): %s", e)
-                return LLMResult(
-                    None,
-                    e,
-                    native_requested=bool(tools is not None and policy.enabled),
-                    native_attempted=native_attempted,
-                )
-            if _is_prompt_too_long(e):
-                logger.warning("Prompt too long (not retrying): %s", e)
-                return LLMResult(None, e)
-            if use_native and isinstance(e, NativeToolUnsupportedError):
-                logger.error("Native tool call unsupported; set use_native_tools=False: %s", e)
-                return LLMResult(None, e, native_requested=True, native_attempted=True)
-            # MockLLMBackend(cycle=False) raises LLMResponsesExhausted when
-            # a test scripted fewer responses than the loop asked for.
-            # Retrying the same exhausted mock never helps; surface the
-            # error immediately so the test author sees the actionable
-            # message on the first try, not after N seconds of backoff.
-            if type(e).__name__ == "LLMResponsesExhausted":
-                logger.warning("Mock LLM exhausted (not retrying): %s", e)
-                return LLMResult(None, e)
-            if use_native:
-                if attempt < max_retries:
-                    wait = RETRY_BACKOFF_BASE * (2**attempt)
-                    logger.warning(
-                        "Native LLM call failed (attempt %d/%d): %s - retrying in %.1fs",
-                        attempt + 1,
-                        max_retries + 1,
-                        e,
-                        wait,
-                    )
-                    time.sleep(wait)
-                    continue
-                return LLMResult(
-                    None,
-                    e,
-                    native_requested=bool(tools is not None and policy.enabled),
-                    native_attempted=native_attempted,
-                )
-            if attempt < attempt_limit - 1:
-                wait = RETRY_BACKOFF_BASE * (2**attempt)
-                logger.warning(
-                    "LLM call failed (attempt %d/%d): %s - retrying in %.1fs",
-                    attempt + 1,
-                    max_retries + 1,
-                    e,
-                    wait,
-                )
-                time.sleep(wait)
-            else:
-                logger.error(
-                    "LLM call failed after %d attempts: %s",
-                    max_retries + 1,
-                    last_error,
-                )
-                return LLMResult(None, last_error)
-    return LLMResult(None, last_error)
+    from looplet._llm_call import drive_llm_call_sync, run_llm_call_machine
+
+    return drive_llm_call_sync(
+        run_llm_call_machine(
+            llm,
+            prompt,
+            max_tokens=max_tokens,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_retries=max_retries,
+            tools=tools,
+            native_policy=native_policy,
+            cancel_token=cancel_token,
+            max_continuations=max_continuations,
+            cache_breakpoints=cache_breakpoints,
+            generate_kwargs=generate_kwargs,
+            should_continue=should_continue,
+            on_chunk=on_chunk,
+            on_tool_call=on_tool_call,
+            on_stream_reset=on_stream_reset,
+            retry_backoff_base=RETRY_BACKOFF_BASE,
+            mode_label="Sync",
+        ),
+        llm=llm,
+        sleep_fn=time.sleep,
+    )
 
 
 # ── Parse Error Recovery ─────────────────────────────────────────

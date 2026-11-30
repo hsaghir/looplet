@@ -154,6 +154,12 @@ if TYPE_CHECKING:
     )
     from looplet.events import EventPayload, LifecycleEvent
     from looplet.execution_session import ExecutionSession
+    from looplet.gemini_backend import (
+        AsyncGeminiBackend,
+        AsyncGeminiStreamingBackend,
+        GeminiBackend,
+        GeminiStreamingBackend,
+    )
     from looplet.harness import ResolvedHarness, resolve_harness
     from looplet.harness_snapshot import serialize_harness
     from looplet.hook_decision import (
@@ -306,6 +312,12 @@ _EXPORT_MODULES: dict[str, tuple[str, ...]] = {
         "AsyncOpenAIResponsesBackend",
         "OpenAIBackend",
         "OpenAIResponsesBackend",
+    ),
+    "looplet.gemini_backend": (
+        "AsyncGeminiBackend",
+        "AsyncGeminiStreamingBackend",
+        "GeminiBackend",
+        "GeminiStreamingBackend",
     ),
     "looplet.blueprints": (
         "AgentBlueprint",
@@ -830,6 +842,10 @@ __all__ = [
     "run_sub_loops_async",
     "OpenAIResponsesBackend",
     "AsyncOpenAIResponsesBackend",
+    "GeminiBackend",
+    "GeminiStreamingBackend",
+    "AsyncGeminiBackend",
+    "AsyncGeminiStreamingBackend",
     "ContentBlock",
     "MessageRole",
     "branch_from_checkpoint",

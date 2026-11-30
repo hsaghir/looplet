@@ -3621,16 +3621,18 @@ def make_backend(
             configure(request_options)
         return backend
 
+    has_anthropic = bool(os.environ.get("ANTHROPIC_API_KEY"))
+    has_openai = bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_BASE_URL"))
+    has_gemini = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
     if (
         not (provider or os.environ.get("LOOPLET_PROVIDER"))
-        and os.environ.get("ANTHROPIC_API_KEY")
-        and (os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_BASE_URL"))
+        and (int(has_anthropic) + int(has_openai) + int(has_gemini)) > 1
     ):
         import warnings
 
         warnings.warn(
-            "Multiple providers are configured. Selecting Anthropic by default. "
-            "Set LOOPLET_PROVIDER=openai or LOOPLET_PROVIDER=anthropic to choose explicitly.",
+            "Multiple providers are configured. Selecting the first configured provider by default. "
+            "Set LOOPLET_PROVIDER=openai, anthropic, or gemini to choose explicitly.",
             ProviderSelectionWarning,
             stacklevel=2,
         )
@@ -3638,17 +3640,18 @@ def make_backend(
     prov = (
         provider
         or os.environ.get("LOOPLET_PROVIDER")
-        or ("anthropic" if os.environ.get("ANTHROPIC_API_KEY") else "")
-        or (
-            "openai"
-            if os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_BASE_URL")
-            else ""
-        )
+        or ("anthropic" if has_anthropic else "")
+        or ("openai" if has_openai else "")
+        or ("gemini" if has_gemini else "")
     ).lower()
     if prov in ("anthropic", "claude"):
         return configured(AnthropicBackend.from_env(model=model))
     if prov in ("openai", "oai"):
         return configured(OpenAIBackend.from_env(model=model))
+    if prov in ("gemini", "google"):
+        from looplet.gemini_backend import GeminiBackend  # noqa: PLC0415
+
+        return configured(GeminiBackend.from_env(model=model))
     # OpenAI-compatible proxy (Copilot proxy / local endpoint)
     # Any host with these set drives over RPC
     # with no glue, no provider= needed.
@@ -3680,8 +3683,21 @@ def make_backend(
             )
         )
     raise ValueError(
-        "make_backend(): could not resolve a provider. Pass provider='anthropic'|'openai' "
+        "make_backend(): could not resolve a provider. Pass provider='anthropic'|'openai'|'gemini' "
         "(or kwargs.provider over RPC), set LOOPLET_PROVIDER, export ANTHROPIC_API_KEY / "
-        "OPENAI_API_KEY (or OPENAI_BASE_URL / COPILOT_PROXY_URL for a proxy), or set "
-        "LOOPLET_ALLOW_MOCK=1 for a keyless deterministic mock."
+        "OPENAI_API_KEY / GEMINI_API_KEY (or OPENAI_BASE_URL / COPILOT_PROXY_URL for a proxy), "
+        "or set LOOPLET_ALLOW_MOCK=1 for a keyless deterministic mock."
     )
+
+
+def __getattr__(name: str) -> Any:
+    if name in {
+        "GeminiBackend",
+        "GeminiStreamingBackend",
+        "AsyncGeminiBackend",
+        "AsyncGeminiStreamingBackend",
+    }:
+        from looplet import gemini_backend  # noqa: PLC0415
+
+        return getattr(gemini_backend, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

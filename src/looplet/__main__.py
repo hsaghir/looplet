@@ -351,6 +351,8 @@ def _endpoint_check(backend: Any) -> dict[str, str] | None:
     variables: tuple[str, ...] = ()
     if isinstance(backend, AnthropicBackend):
         variables = ("ANTHROPIC_BASE_URL",)
+    elif getattr(backend, "_provider", None) == "gemini":
+        variables = ("GEMINI_BASE_URL", "GOOGLE_GEMINI_BASE_URL")
     elif isinstance(backend, OpenAIBackend):
         provider = os.environ.get("LOOPLET_PROVIDER", "").lower()
         if provider in {"openai", "oai"} or (

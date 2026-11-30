@@ -80,6 +80,9 @@ MODEL_PRICES: dict[str, ModelPrice] = {
     "gpt-4o-mini": ModelPrice(input=0.15, output=0.60, cache_read=0.075),
     "gpt-5": ModelPrice(input=5.0, output=20.0, cache_read=2.50),
     "gpt-4.1": ModelPrice(input=3.0, output=12.0, cache_read=0.75),
+    # Gemini
+    "gemini-2.5-flash": ModelPrice(input=0.15, output=0.60, cache_read=0.0375),
+    "gemini-2.5-pro": ModelPrice(input=1.25, output=10.0, cache_read=0.31),
 }
 
 
@@ -106,8 +109,10 @@ def extract_usage(raw_response: Any) -> dict[str, int]:
         return out
 
     usage = getattr(raw_response, "usage", None)
+    if usage is None:
+        usage = getattr(raw_response, "usage_metadata", None)
     if usage is None and isinstance(raw_response, dict):
-        usage = raw_response.get("usage", raw_response)
+        usage = raw_response.get("usage", raw_response.get("usage_metadata", raw_response))
 
     if usage is None:
         return out
@@ -124,6 +129,26 @@ def extract_usage(raw_response: Any) -> dict[str, int]:
 
     if isinstance(usage, dict) and ("input" in usage or "output" in usage):
         return {key: _g(usage, key) for key in out}
+
+    if (
+        (
+            isinstance(usage, dict)
+            and (
+                "prompt_token_count" in usage
+                or "response_token_count" in usage
+                or "candidates_token_count" in usage
+            )
+        )
+        or getattr(usage, "prompt_token_count", None) is not None
+        or getattr(usage, "response_token_count", None) is not None
+        or getattr(usage, "candidates_token_count", None) is not None
+    ):
+        prompt_tokens = _g(usage, "prompt_token_count")
+        cached = _g(usage, "cached_content_token_count")
+        out["cache_read"] = cached
+        out["input"] = max(0, prompt_tokens - cached)
+        out["output"] = _g(usage, "response_token_count") or _g(usage, "candidates_token_count")
+        return out
 
     out["input"] = _g(usage, "input_tokens") or _g(usage, "prompt_tokens")
     out["output"] = _g(usage, "output_tokens") or _g(usage, "completion_tokens")

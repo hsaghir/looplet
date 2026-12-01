@@ -550,3 +550,59 @@ def test_terminal_control_escaping_and_symlink_confinement(tmp_path: Path) -> No
     diff_broken = diff_eval_runs(batch_before, batch_broken)
     assert diff_broken.valid is False
     assert diff_broken.exit_code == 2
+
+
+def test_provenance_sink_cross_directory_save_eval_run_and_diff(tmp_path: Path) -> None:
+    """Saving an eval run to a different dir than ProvenanceSink exports CAS blobs cleanly."""
+    from looplet import (
+        EvalHook,
+        LoopConfig,
+        MockLLMBackend,
+        ProvenanceSink,
+        composable_loop,
+        eval_mark,
+        tool,
+        tools_from,
+    )
+
+    def _run_once(slot: Path, *, answer: str) -> Path:
+        @tool
+        def echo(*, text: str) -> dict[str, str]:
+            """Echo text."""
+            return {"text": text}
+
+        @eval_mark("required")
+        def eval_ok(ctx: Any) -> bool:
+            return ctx.final_output.get("answer") == "good"
+
+        sink = ProvenanceSink(dir=slot / "live_trace")
+        recorder = sink.trajectory_hook()
+        hook = EvalHook(evaluators=[eval_ok])
+        tools = tools_from([echo], include_done=True, done_parameters={"answer": "Answer"})
+        llm = MockLLMBackend(
+            responses=[
+                f'{{"tool": "echo", "args": {{"text": "{answer}"}}}}',
+                f'{{"tool": "done", "args": {{"answer": "{answer}"}}}}',
+            ]
+        )
+        for _step in composable_loop(
+            llm=sink.wrap_llm(llm),
+            task="test",
+            tools=tools,
+            config=LoopConfig(max_steps=4, use_native_tools=False),
+            hooks=[recorder, hook],
+        ):
+            pass
+        return save_eval_run(
+            slot / "exported_eval",
+            recorder=recorder,
+            eval_hook=hook,
+            case=EvalCase(id="cross_dir_case", task={"goal": "test"}),
+        )
+
+    before = _run_once(tmp_path / "before", answer="bad")
+    after = _run_once(tmp_path / "after", answer="good")
+    diff = diff_eval_runs(before, after)
+    assert diff.valid is True
+    assert diff.status == "changed"
+    assert diff.exit_code == 0

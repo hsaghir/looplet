@@ -23,7 +23,14 @@ __all__ = ["RunStore", "MemoryRunStore", "FileRunStore"]
 
 
 def _clone_event(event: RunEvent) -> RunEvent:
-    return replace(event, payload=fast_clone(event.payload))
+    return RunEvent(
+        envelope=event.envelope,
+        sequence=event.sequence,
+        timestamp=event.timestamp,
+        kind=event.kind,
+        payload=fast_clone(event.payload),
+        artifact_refs=event.artifact_refs,
+    )
 
 
 def _clone_checkpoint(checkpoint: Checkpoint) -> Checkpoint:
@@ -271,6 +278,9 @@ class FileRunStore:
         self._run_locks: weakref.WeakValueDictionary[str, _RunLock] = weakref.WeakValueDictionary()
         self._recent_run_locks: OrderedDict[str, _RunLock] = OrderedDict()
         self._header_cache: OrderedDict[str, tuple[int, int, RunRecord]] = OrderedDict()
+        self._events_cache: OrderedDict[
+            str, tuple[tuple[int, int], int, int, bytes, tuple[RunEvent, ...]]
+        ] = OrderedDict()
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
@@ -546,13 +556,58 @@ class FileRunStore:
     def _events_unlocked(self, run_id: str) -> tuple[RunEvent, ...]:
         path = self._file(run_id, "events.jsonl")
         if not path.is_file():
+            with self._lock:
+                self._events_cache.pop(run_id, None)
             return ()
-        events: list[RunEvent] = []
-        with path.open(encoding="utf-8") as handle:
-            for line in handle:
-                if line.strip():
-                    events.append(RunEvent.from_dict(json.loads(line)))
-        return tuple(events)
+        st = path.stat()
+        file_id = (st.st_dev, st.st_ino)
+        mtime_ns = st.st_mtime_ns
+        size = st.st_size
+        base_events: tuple[RunEvent, ...] = ()
+        start_offset = 0
+        expected_tail = b""
+        with self._lock:
+            cached = self._events_cache.get(run_id)
+            if cached is not None:
+                c_id, c_mtime, c_offset, c_tail, c_events = cached
+                if c_id == file_id and c_mtime == mtime_ns and c_offset == size:
+                    self._events_cache.move_to_end(run_id)
+                    return tuple(_clone_event(e) for e in c_events)
+                if c_id == file_id and size > c_offset and c_offset > 0:
+                    base_events = c_events
+                    start_offset = c_offset
+                    expected_tail = c_tail
+        new_complete: list[RunEvent] = []
+        trailing: list[RunEvent] = []
+        new_offset = start_offset
+        tail_buf = expected_tail
+        with path.open("rb") as handle:
+            if start_offset:
+                handle.seek(start_offset - len(expected_tail))
+                if handle.read(len(expected_tail)) != expected_tail:
+                    handle.seek(0)
+                    base_events = ()
+                    new_offset = 0
+                    tail_buf = b""
+            for raw_line in handle:
+                text = raw_line.decode("utf-8")
+                if raw_line.endswith(b"\n"):
+                    new_offset += len(raw_line)
+                    tail_buf = (tail_buf + raw_line)[-64:]
+                    if text.strip():
+                        new_complete.append(RunEvent.from_dict(json.loads(text)))
+                elif text.strip():
+                    trailing.append(RunEvent.from_dict(json.loads(text)))
+        merged = base_events + tuple(new_complete) if new_complete else base_events
+        with self._lock:
+            self._events_cache.pop(run_id, None)
+            self._events_cache[run_id] = (file_id, mtime_ns, new_offset, tail_buf, merged)
+            while len(self._events_cache) > 64:
+                self._events_cache.popitem(last=False)
+        result = tuple(_clone_event(e) for e in merged)
+        if trailing:
+            return result + tuple(trailing)
+        return result
 
     def _require_unlocked(self, run_id: str) -> RunRecord:
         record = self._load_unlocked(run_id, include_events=False)

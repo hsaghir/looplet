@@ -14,7 +14,6 @@ import time
 import types
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
 from dataclasses import dataclass, field
 from dataclasses import replace as _dc_replace
 from functools import partial
@@ -31,7 +30,7 @@ from typing import (
     overload,
 )
 
-from looplet.backend_contract import json_snapshot
+from looplet.backend_contract import fast_clone, json_snapshot
 from looplet.hook_decision import HookDecision, Stop
 from looplet.types import (
     CancelToken,
@@ -757,7 +756,7 @@ class ToolSpec:
         schema = {
             "name": self.name,
             "description": self.description,
-            "input_schema": deepcopy(self.parameters)
+            "input_schema": fast_clone(self.parameters)
             if self.is_json_schema
             else self.to_json_schema(),
         }
@@ -777,7 +776,7 @@ class ToolSpec:
                 "description": self.description,
                 "input_schema": self.parameters,
             }
-        return deepcopy(self._cached_api_schema())
+        return fast_clone(self._cached_api_schema())
 
     def to_json_schema(self) -> dict[str, Any]:
         """Return the parameter schema as a JSON Schema object.
@@ -807,7 +806,7 @@ class ToolSpec:
         }
         for name, descriptor in self.parameters.items():
             if isinstance(descriptor, dict):
-                property_schema = deepcopy(descriptor)
+                property_schema = fast_clone(descriptor)
                 declared_type = property_schema.get("type")
                 optional = False
                 if isinstance(declared_type, str):
@@ -1861,7 +1860,7 @@ class BaseToolRegistry:
         store = self._external_result_store()
         if store is not None:
             return store.get_result(key)
-        return deepcopy(self._evidence_results[key])
+        return fast_clone(self._evidence_results[key])
 
     def list_results(
         self, *, offset: int = 0, limit: int = 10, end_offset: int | None = None
@@ -1950,7 +1949,7 @@ class BaseToolRegistry:
         store = self._external_result_store()
         if store is not None:
             return store.snapshot_results()
-        return {k: deepcopy(self._evidence_results[k]) for k in self._evidence_results}
+        return {k: fast_clone(self._evidence_results[k]) for k in self._evidence_results}
 
     def checkpoint_results(self) -> dict[str, Any]:
         """Use a store's durable reference when supported; preserve explicit snapshots."""

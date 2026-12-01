@@ -33,7 +33,7 @@ def test_file_run_store_incremental_events_cache_and_invalidation(tmp_path: Path
     ev1 = store.events("run-inc")
     assert [e.sequence for e in ev1] == [0, 1, 2]
     assert "run-inc" in store._events_cache
-    _, _, offset1, cached1 = store._events_cache["run-inc"]
+    _, _, offset1, _, cached1 = store._events_cache["run-inc"]
     assert offset1 > 0
     assert len(cached1) == 3
 
@@ -55,7 +55,7 @@ def test_file_run_store_incremental_events_cache_and_invalidation(tmp_path: Path
     )
     ev3 = store.events("run-inc")
     assert [e.sequence for e in ev3] == [0, 1, 2, 3]
-    _, _, offset2, cached2 = store._events_cache["run-inc"]
+    _, _, offset2, _, cached2 = store._events_cache["run-inc"]
     assert offset2 > offset1
     assert len(cached2) == 4
 
@@ -73,6 +73,26 @@ def test_file_run_store_incremental_events_cache_and_invalidation(tmp_path: Path
     ev4 = store.events("run-inc")
     assert [e.sequence for e in ev4] == [0, 1, 2, 3, 4]
     assert store._events_cache["run-inc"][2] == offset2
+
+    # In-place overwrite on the SAME inode to a larger size is detected via tail signature.
+    rewritten_lines = [
+        json.dumps(
+            RunEvent(
+                envelope=env,
+                sequence=100 + k,
+                timestamp=float(100 + k),
+                kind="rewritten",
+                payload={"rewritten": k, "pad": "x" * 60},
+            ).to_dict()
+        )
+        + "\n"
+        for k in range(6)
+    ]
+    with events_path.open("w", encoding="utf-8") as handle:
+        handle.writelines(rewritten_lines)
+    ev_rewritten = store.events("run-inc")
+    assert [e.sequence for e in ev_rewritten] == [100, 101, 102, 103, 104, 105]
+    assert all(e.kind == "rewritten" for e in ev_rewritten)
 
     # Replacing the file (new inode / truncated) invalidates cache cleanly.
     replacement = tmp_path / "replacement.jsonl"

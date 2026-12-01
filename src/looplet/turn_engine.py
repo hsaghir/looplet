@@ -1465,6 +1465,561 @@ def _finalize_turn_machine_gen(
     return trace
 
 
+@dataclass(slots=True)
+class _TurnStreamState:
+    """Mutable holder for the current turn's optional speculative stream executor."""
+
+    executor: Any = None
+    consumed: bool = False
+
+
+def _run_primary_llm_turn_gen(
+    *,
+    preflight_too_long: bool,
+    estimated_tokens: int,
+    step_num: int,
+    prompt: str,
+    effective_llm: Any,
+    config: LoopConfig,
+    tools: Any,
+    tool_view: Any,
+    native_policy: Any,
+    hooks: list[Any],
+    state: Any,
+    loop_ctx: Any,
+    turns: Any,
+    rendered_memory: str,
+    stream: Any,
+    has_streaming_hook: bool,
+    allow_speculative: bool,
+    make_stream_executor: Callable[[], Any],
+    make_tool_ctx: Callable[[ToolCall, int, Any], Any],
+    active_stream_box: list[Any] | None,
+    stream_state: _TurnStreamState,
+    drain_unused_stream_executor: Callable[[], Generator[Any, Any, list[dict[str, Any]]]],
+    llm_calls: int,
+    usage_calls: int,
+    LLMCallStartEventCls: Any,
+    LLMCallEndEventCls: Any,
+) -> Generator[Any, Any, tuple[Any, list[dict[str, Any]], int, int, int, bool]]:
+    """Run preflight overflow check or execute the primary LLM call for a turn.
+
+    Returns ``(llm_result, discarded_stream_receipts, llm_calls, usage_calls,
+    turn_usage_calls, deadline_exceeded)``.
+    """
+    from looplet.loop import (  # noqa: PLC0415
+        _count_usage_calls,
+        _deadline_expired,
+        _record_run_stats,
+        _set_run_lifecycle,
+    )
+    from looplet.scaffolding import ContextOverflowError, LLMResult  # noqa: PLC0415
+    from looplet.streaming import StreamingHook  # noqa: PLC0415
+    from looplet.types import RunPhase, ToolCall  # noqa: PLC0415
+
+    turn_usage_calls = 0
+    discarded_stream_receipts: list[dict[str, Any]] = []
+
+    if preflight_too_long:
+        logger.warning(
+            "Pre-flight block: prompt ~%d tokens exceeds safe limit - %s",
+            estimated_tokens,
+            "running recovery before LLM call"
+            if config.reactive_recovery
+            else "stopping before LLM call",
+        )
+        llm_result = LLMResult(
+            None,
+            ContextOverflowError(
+                f"prompt estimate {estimated_tokens} tokens exceeds safe context "
+                f"limit {config.context_window - 3_000}"
+            ),
+        )
+        return (
+            llm_result,
+            discarded_stream_receipts,
+            llm_calls,
+            usage_calls,
+            turn_usage_calls,
+            False,
+        )
+
+    if (
+        stream is not None
+        and LLMCallStartEventCls is not None
+        and (turns is None or not has_streaming_hook)
+    ):
+        stream.emit(
+            LLMCallStartEventCls(
+                step_num=step_num,
+                model_turn_id=turns.turn_id if turns is not None else None,
+            )
+        )
+    llm_span = (
+        config.tracer.start_span(f"llm.call.step_{step_num}", attributes={"step": step_num})
+        if config.tracer is not None
+        else None
+    )
+    tool_schemas = (
+        list(tool_view.schemas) if (native_policy.enabled and not native_policy.demoted) else None
+    )
+    cache_bps: list[Any] | None = None
+    if config.cache_policy is not None:
+        from looplet.cache import CacheBreakDetector as _CBD  # noqa: PLC0415
+        from looplet.cache import compute_breakpoints as _compute_bps  # noqa: PLC0415
+
+        schemas_text = tool_view.catalog_text
+        detector = next((h for h in hooks if isinstance(h, _CBD)), None)
+        if detector is not None:
+            cache_bps = detector.record(
+                step_num,
+                system_prompt=config.system_prompt,
+                tool_schemas_text=schemas_text,
+                memory_text=rendered_memory,
+            )
+        else:
+            cache_bps = _compute_bps(
+                config.cache_policy,
+                system_prompt=config.system_prompt,
+                tool_schemas_text=schemas_text,
+                memory_text=rendered_memory,
+            )
+
+    llm_t0 = time.perf_counter()
+    _set_run_lifecycle(loop_ctx, phase=RunPhase.LLM)
+    chunk_emitters = [h.emitter for h in hooks if isinstance(h, StreamingHook)]
+    if stream is not None and not has_streaming_hook:
+        chunk_emitters.append(stream)
+
+    def _emit_chunk(chunk: str, chunk_index: int) -> None:
+        from looplet.streaming import LLMChunkEvent  # noqa: PLC0415
+
+        ev = LLMChunkEvent(step_num=step_num, chunk=chunk, chunk_index=chunk_index)
+        for em in chunk_emitters:
+            em.emit(ev)
+
+    stream_submitted_count = 0
+    stream_halted = False
+    stream_submitted_ids: set[str] = set()
+    if allow_speculative:
+        stream_state.executor = make_stream_executor()
+        if active_stream_box is not None:
+            active_stream_box[0] = (stream_state.executor, state)
+
+    def _on_stream_tool_call(block: dict[str, Any]) -> None:
+        nonlocal stream_submitted_count, stream_halted
+        if stream_state.executor is None or stream_halted:
+            return
+        if stream_submitted_count >= max(0, int(getattr(state, "budget_remaining", 0))):
+            stream_halted = True
+            return
+        name = block.get("name", "")
+        call_id = block.get("id", "")
+        raw_input = block.get("input", {})
+        if (
+            not isinstance(name, str)
+            or not name
+            or not isinstance(call_id, str)
+            or not call_id
+            or call_id in stream_submitted_ids
+            or not isinstance(raw_input, dict)
+            or "_raw_arguments" in raw_input
+            or name in config.resolve_terminal_outcomes()
+        ):
+            stream_halted = True
+            return
+        spec = tools._tools.get(name)
+        if spec is None or not spec.is_concurrent_safe(raw_input):
+            stream_halted = True
+            return
+        tc = ToolCall(tool=name, args=dict(raw_input), call_id=call_id)
+        t_ctx = make_tool_ctx(tc, step_num + stream_submitted_count, effective_llm)
+        stream_submitted_ids.add(call_id)
+        stream_submitted_count += 1
+        stream_state.executor.submit(tc, ctx=t_ctx)
+
+    def _on_stream_reset() -> bool:
+        return stream_submitted_count == 0
+
+    try:
+        llm_result = yield _CallLLM(
+            effective_llm,
+            prompt,
+            {
+                "max_tokens": config.max_tokens,
+                "system_prompt": config.system_prompt,
+                "temperature": config.temperature,
+                "tools": tool_schemas,
+                "native_policy": native_policy,
+                "cancel_token": config.cancel_token,
+                "max_continuations": config.max_turn_continuations,
+                "cache_breakpoints": cache_bps,
+                "generate_kwargs": config.generate_kwargs or None,
+                "should_continue": lambda: not _deadline_expired(loop_ctx),
+                "on_chunk": _emit_chunk if chunk_emitters else None,
+                "on_tool_call": _on_stream_tool_call if stream_state.executor is not None else None,
+                "on_stream_reset": _on_stream_reset if stream_state.executor is not None else None,
+            },
+        )
+    except BaseException:
+        yield from drain_unused_stream_executor()
+        raise
+    else:
+        if stream_state.executor is not None and not llm_result.ok:
+            discarded_stream_receipts = yield from drain_unused_stream_executor()
+    finally:
+        if llm_span is not None and config.tracer is not None:
+            config.tracer.end_span(llm_span)
+
+    loop_ctx.native_tool_stats.record(llm_result)
+    llm_calls += llm_result.calls + (0 if llm_result.native_attempted else llm_result.continuations)
+    turn_usage_calls = _count_usage_calls(llm_result)
+    usage_calls += turn_usage_calls
+    _record_run_stats(state, llm_calls=llm_calls, usage_calls=usage_calls, config=config)
+    if _deadline_expired(loop_ctx) and turns is None:
+        yield from drain_unused_stream_executor()
+        return (
+            llm_result,
+            discarded_stream_receipts,
+            llm_calls,
+            usage_calls,
+            turn_usage_calls,
+            True,
+        )
+    state_metadata = getattr(state, "metadata", None)
+    if isinstance(state_metadata, dict) and loop_ctx.native_tool_stats.has_activity:
+        state_metadata["native_tool_stats"] = loop_ctx.native_tool_stats.to_dict()
+    llm_dur_ms = (time.perf_counter() - llm_t0) * 1000.0
+    if (
+        stream is not None
+        and LLMCallEndEventCls is not None
+        and (turns is None or not has_streaming_hook)
+    ):
+        stream.emit(
+            LLMCallEndEventCls(
+                step_num=step_num,
+                model_turn_id=turns.turn_id if turns is not None else None,
+                response_length=len(llm_result.text or ""),
+                duration_ms=llm_dur_ms,
+                usage=llm_result.usage
+                or ((getattr(effective_llm, "last_usage", None) or {}) if llm_result.ok else {}),
+            )
+        )
+    return (
+        llm_result,
+        discarded_stream_receipts,
+        llm_calls,
+        usage_calls,
+        turn_usage_calls,
+        False,
+    )
+
+
+def _dispatch_regular_calls_gen(
+    *,
+    regular_calls: list[ToolCall],
+    done_idx: int | None,
+    step_num: int,
+    tools: Any,
+    config: LoopConfig,
+    hooks: list[Any],
+    state: Any,
+    session_log: Any,
+    context: Any,
+    loop_ctx: Any,
+    task: Any,
+    effective_llm: Any,
+    history: Any,
+    extract_entities: Any,
+    extract_step_metadata: Any,
+    all_step_entities: list[str],
+    post_dispatch_parts: list[str],
+    checkpoint_store: Any,
+    checkpoint_state: Any,
+    policy_checkpoint_metadata: Any,
+    make_tool_ctx: Callable[[ToolCall, int, Any], Any],
+    save_step_checkpoint: Callable[..., Generator[Any, Any, None]],
+    stream: Any,
+    stream_state: _TurnStreamState,
+    active_stream_box: list[Any] | None,
+    stop_reason: str,
+    hook_requested_stop: bool,
+    ToolDispatchEventCls: Any,
+    ToolResultEventCls: Any,
+    StepEndEventCls: Any,
+) -> Generator[Any, Any, tuple[str, bool, bool]]:
+    """Dispatch non-terminal tool calls (parallel or serial) and record steps.
+
+    Returns ``(stop_reason, hook_requested_stop, done)``.
+    """
+    from looplet.checkpoint import _pending_dispatch_checkpoint  # noqa: PLC0415
+    from looplet.loop import (  # noqa: PLC0415
+        _deadline_expired,
+        _set_run_lifecycle,
+        _step_metadata,
+    )
+    from looplet.tools import _summarize_args_dict  # noqa: PLC0415
+    from looplet.types import RunPhase, Step  # noqa: PLC0415
+
+    done = False
+    _set_run_lifecycle(loop_ctx, phase=RunPhase.DISPATCHING)
+
+    def _record_cancelled_settled_step(
+        tc_offset_idx: int, settled_call: Any, settled_res: Any
+    ) -> None:
+        c_step = step_num + tc_offset_idx
+        t_spec = tools._tools.get(settled_call.tool)
+        if not (t_spec and t_spec.free):
+            state.queries_used += 1
+        d_mode = (
+            "parallel"
+            if config.concurrent_dispatch
+            and t_spec is not None
+            and t_spec.is_concurrent_safe(settled_call.args)
+            else "serial"
+        )
+        s_obj = Step(
+            number=c_step,
+            tool_call=settled_call,
+            tool_result=settled_res,
+            metadata=_step_metadata(settled_call, dispatch_mode=d_mode),
+        )
+        if t_spec and t_spec.free and settled_res.error is None:
+            s_obj.metadata["budget_free"] = True
+        state.steps.append(s_obj)
+        s_ents = extract_entities(settled_res.data)
+        all_step_entities.extend(s_ents)
+        s_findings, s_highlights = extract_step_metadata(state, c_step)
+        history.record_step(
+            s_obj,
+            theory=settled_call.args.get("__theory__", ""),
+            entities=s_ents,
+            findings=s_findings,
+            highlights=s_highlights,
+            recall_key=settled_res.result_key or "",
+        )
+
+    groups = (
+        [regular_calls] if config.concurrent_dispatch else [[tc_item] for tc_item in regular_calls]
+    )
+    pre_streamed_calls = (
+        stream_state.executor.submitted_calls() if stream_state.executor is not None else {}
+    )
+    if stream_state.executor is not None:
+        raw_streamed = yield _DrainStreamExecutor(stream_state.executor)
+        stream_state.consumed = True
+        if active_stream_box is not None:
+            active_stream_box[0] = None
+        pre_streamed = {r.call_id: r for r in raw_streamed if r.call_id is not None}
+    else:
+        stream_state.consumed = True
+        pre_streamed = {}
+
+    dispatched_triples: list[tuple[int, Any, Any, bool]] = []
+    offset = 0
+    for group in groups:
+        group_step = step_num + offset
+        intercepted = yield from _intercept_tool_calls_gen(
+            group, hooks, state, session_log, context, group_step
+        )
+        post_dispatch_parts.extend(intercepted.extra_context)
+        dispatch_items = [
+            (index, call)
+            for index, call in enumerate(group)
+            if index not in intercepted.intercepted
+        ]
+        calls_to_dispatch = [call for _, call in dispatch_items]
+        if calls_to_dispatch:
+            if checkpoint_store is not None:
+                pending_step_no = group_step + len(group) - 1
+                pending_cp = _pending_dispatch_checkpoint(
+                    **build_pending_dispatch_kwargs(
+                        loop_ctx,
+                        calls=list(group),
+                        dispatching=list(calls_to_dispatch),
+                        step_number=pending_step_no,
+                        task=task,
+                        checkpoint_state=checkpoint_state,
+                        ckpt_store=checkpoint_store,
+                        policy_checkpoint_metadata=policy_checkpoint_metadata,
+                        include_tool_results=False,
+                    )
+                )
+                yield _SaveCheckpoint(
+                    lambda pcp=pending_cp, ps=pending_step_no: checkpoint_store.save(
+                        replace(pcp, tool_results_store=loop_ctx.tools.checkpoint_results()),
+                        key=f"step_{ps}_pending",
+                    )
+                )
+            reused_by_pos: dict[int, Any] = {}
+            remaining_calls: list[Any] = []
+            remaining_contexts: list[Any] = []
+            remaining_indices: list[int] = []
+            for pos, (index, call) in enumerate(dispatch_items):
+                sub_call = (
+                    pre_streamed_calls.get(call.call_id) if call.call_id is not None else None
+                )
+                if (
+                    call.call_id is not None
+                    and call.call_id in pre_streamed
+                    and sub_call is not None
+                    and sub_call.tool == call.tool
+                    and sub_call.args == call.args
+                ):
+                    reused_by_pos[pos] = pre_streamed.pop(call.call_id)
+                else:
+                    remaining_calls.append(call)
+                    remaining_indices.append(index)
+                    remaining_contexts.append(
+                        make_tool_ctx(call, group_step + index, effective_llm)
+                    )
+            if not remaining_calls:
+                results = [reused_by_pos[p] for p in range(len(calls_to_dispatch))]
+            else:
+                results = yield _DispatchRegularBatch(
+                    tools=tools,
+                    config=config,
+                    remaining_calls=remaining_calls,
+                    remaining_contexts=remaining_contexts,
+                    remaining_indices=remaining_indices,
+                    reused_by_pos=reused_by_pos,
+                    dispatch_items=dispatch_items,
+                    offset=offset,
+                    record_settled_cb=_record_cancelled_settled_step,
+                )
+        else:
+            results = []
+
+        dispatch_results = iter(results)
+        dispatched_triples.clear()
+        for index, call in enumerate(group):
+            was_intercepted = index in intercepted.intercepted
+            res_item = intercepted.intercepted[index] if was_intercepted else next(dispatch_results)
+            dispatched_triples.append((offset + index, call, res_item, was_intercepted))
+        offset += len(group)
+
+        broke_serial = False
+        for tc_idx, tool_call, tool_result, was_intercepted in dispatched_triples:
+            cur_step = step_num + tc_idx
+            tool_spec = tools._tools.get(tool_call.tool)
+            if not (tool_spec and tool_spec.free) and not was_intercepted:
+                state.queries_used += 1
+
+            dispatch_mode = (
+                "parallel"
+                if config.concurrent_dispatch
+                and tool_spec is not None
+                and tool_spec.is_concurrent_safe(tool_call.args)
+                else "serial"
+            )
+            event_metadata = _step_metadata(tool_call, dispatch_mode=dispatch_mode).get("turn", {})
+
+            if stream is not None and ToolDispatchEventCls is not None:
+                stream.emit(
+                    ToolDispatchEventCls(
+                        step_num=cur_step,
+                        tool_name=tool_call.tool,
+                        args_summary=_summarize_args_dict(tool_call.args),
+                        metadata=event_metadata,
+                    )
+                )
+
+            pd = yield from _run_post_dispatch_hooks_gen(
+                tool_call,
+                tool_result,
+                hooks,
+                state,
+                session_log,
+                context,
+                cur_step,
+            )
+            tool_result = pd.tool_result
+            post_dispatch_parts.extend(pd.extra_context)
+            if pd.stop_reason is not None:
+                stop_reason = pd.stop_reason
+                hook_requested_stop = True
+
+            step = Step(
+                number=cur_step,
+                tool_call=tool_call,
+                tool_result=tool_result,
+                metadata=_step_metadata(tool_call, dispatch_mode=dispatch_mode),
+            )
+            if tool_spec and tool_spec.free and not was_intercepted and tool_result.error is None:
+                step.metadata["budget_free"] = True
+
+            yield _AppendStep(state, step)
+            step_entities = commit_step_to_history(
+                step=step,
+                cur_step=cur_step,
+                state=state,
+                history=history,
+                extract_entities=extract_entities,
+                extract_step_metadata=extract_step_metadata,
+                all_step_entities=all_step_entities,
+                already_appended=True,
+            )
+
+            if stream is not None and ToolResultEventCls is not None:
+                stream.emit(
+                    ToolResultEventCls(
+                        step_num=cur_step,
+                        tool_name=tool_result.tool,
+                        duration_ms=tool_result.duration_ms,
+                        has_error=tool_result.error is not None,
+                        metadata=event_metadata,
+                    )
+                )
+            if stream is not None and StepEndEventCls is not None:
+                stream.emit(
+                    StepEndEventCls(
+                        step_num=cur_step,
+                        classification="continue",
+                        new_entities_count=len(step_entities),
+                        metadata=event_metadata,
+                    )
+                )
+            yield from _notify_post_step_gen(hooks, state, session_log, cur_step)
+            yield from save_step_checkpoint(cur_step)
+            yield _YieldStep(step)
+
+            if not config.concurrent_dispatch:
+                reason = None
+                if _deadline_expired(loop_ctx):
+                    reason = "deadline_exceeded"
+                elif config.cancel_token is not None and config.cancel_token.is_cancelled:
+                    reason = "cancelled"
+                elif tc_idx + 1 < len(regular_calls) or done_idx is not None:
+                    reason = yield from _post_step_stop_reason_gen(
+                        hooks,
+                        state=state,
+                        session_log=session_log,
+                        context=context,
+                        step_num=cur_step,
+                        new_entities=len(step_entities),
+                        requested_reason=stop_reason if hook_requested_stop else None,
+                    )
+                if reason is not None:
+                    stop_reason = reason
+                    done = True
+                    broke_serial = True
+                    break
+        if broke_serial:
+            break
+
+    state_meta = getattr(state, "metadata", None)
+    if pre_streamed and isinstance(state_meta, dict):
+        leftovers = [
+            {**r.to_dict(), "unmatched_speculative": True}
+            for r in pre_streamed.values()
+            if r.metadata.get("execution_status") != "not_executed"
+        ]
+        if leftovers:
+            state_meta.setdefault("speculative_tool_receipts", []).extend(leftovers)
+
+    return stop_reason, hook_requested_stop, done
+
+
 def run_turn_machine(
     *,
     llm: Any,
@@ -1491,7 +2046,6 @@ def run_turn_machine(
     from looplet.assistant_turns import _AssistantTurns
     from looplet.checkpoint import (
         _capture_checkpoint,
-        _pending_dispatch_checkpoint,
         resume_loop_state,
         validate_checkpoint_identity,
     )
@@ -1514,17 +2068,11 @@ def run_turn_machine(
         _prepare_tool_turn,
         _record_run_stats,
         _set_run_lifecycle,
-        _step_metadata,
     )
     from looplet.native_tools import NativeToolPolicy
     from looplet.result_projection import project_tool_result
-    from looplet.scaffolding import (
-        ContextOverflowError,
-        LLMResult,
-    )
     from looplet.streaming import StreamingHook
-    from looplet.tools import _summarize_args_dict
-    from looplet.types import RunPhase, RunStatus, Step, ToolCall
+    from looplet.types import RunPhase, RunStatus
 
     assert tools is not None
     assert state is not None
@@ -2002,18 +2550,14 @@ def run_turn_machine(
         if on_turn_llm_selected is not None:
             on_turn_llm_selected(effective_llm)
 
-        turn_usage_calls = 0
-        discarded_stream_receipts: list[dict[str, Any]] = []
-        stream_executor: Any = None
-        stream_consumed = False
+        stream_state = _TurnStreamState()
 
         def _drain_unused_stream_executor() -> Generator[Any, Any, list[dict[str, Any]]]:
-            nonlocal stream_consumed
-            if stream_executor is None or stream_consumed:
+            if stream_state.executor is None or stream_state.consumed:
                 return []
-            stream_executor.discard()
-            raw_res = yield _DrainStreamExecutor(stream_executor)
-            stream_consumed = True
+            stream_state.executor.discard()
+            raw_res = yield _DrainStreamExecutor(stream_state.executor)
+            stream_state.consumed = True
             if active_stream_box is not None:
                 active_stream_box[0] = None
             receipts = [
@@ -2024,190 +2568,45 @@ def run_turn_machine(
                 s_meta.setdefault("speculative_tool_receipts", []).extend(receipts)
             return receipts
 
-        if preflight_too_long:
-            logger.warning(
-                "Pre-flight block: prompt ~%d tokens exceeds safe limit - %s",
-                estimated_tokens,
-                "running recovery before LLM call"
-                if config.reactive_recovery
-                else "stopping before LLM call",
-            )
-            llm_result = LLMResult(
-                None,
-                ContextOverflowError(
-                    f"prompt estimate {estimated_tokens} tokens exceeds safe context "
-                    f"limit {config.context_window - 3_000}"
-                ),
-            )
-        else:
-            if (
-                stream is not None
-                and _LLMCallStartEvent is not None
-                and (turns is None or not has_streaming_hook)
-            ):
-                stream.emit(
-                    _LLMCallStartEvent(
-                        step_num=step_num,
-                        model_turn_id=turns.turn_id if turns is not None else None,
-                    )
-                )
-            llm_span = (
-                config.tracer.start_span(f"llm.call.step_{step_num}", attributes={"step": step_num})
-                if config.tracer is not None
-                else None
-            )
-            tool_schemas = (
-                list(tool_view.schemas)
-                if (native_policy.enabled and not native_policy.demoted)
-                else None
-            )
-            cache_bps: list[Any] | None = None
-            if config.cache_policy is not None:
-                from looplet.cache import CacheBreakDetector as _CBD
-                from looplet.cache import compute_breakpoints as _compute_bps
-
-                schemas_text = tool_view.catalog_text
-                detector = next((h for h in hooks if isinstance(h, _CBD)), None)
-                if detector is not None:
-                    cache_bps = detector.record(
-                        step_num,
-                        system_prompt=config.system_prompt,
-                        tool_schemas_text=schemas_text,
-                        memory_text=rendered_memory,
-                    )
-                else:
-                    cache_bps = _compute_bps(
-                        config.cache_policy,
-                        system_prompt=config.system_prompt,
-                        tool_schemas_text=schemas_text,
-                        memory_text=rendered_memory,
-                    )
-
-            llm_t0 = time.perf_counter()
-            _set_run_lifecycle(loop_ctx, phase=RunPhase.LLM)
-            chunk_emitters = [h.emitter for h in hooks if isinstance(h, StreamingHook)]
-            if stream is not None and not has_streaming_hook:
-                chunk_emitters.append(stream)
-
-            def _emit_chunk(chunk: str, chunk_index: int) -> None:
-                from looplet.streaming import LLMChunkEvent
-
-                ev = LLMChunkEvent(step_num=step_num, chunk=chunk, chunk_index=chunk_index)
-                for em in chunk_emitters:
-                    em.emit(ev)
-
-            stream_submitted_count = 0
-            stream_halted = False
-            stream_submitted_ids: set[str] = set()
-            if allow_speculative:
-                stream_executor = make_stream_executor()
-                if active_stream_box is not None:
-                    active_stream_box[0] = (stream_executor, state)
-
-            def _on_stream_tool_call(block: dict[str, Any]) -> None:
-                nonlocal stream_submitted_count, stream_halted
-                if stream_executor is None or stream_halted:
-                    return
-                if stream_submitted_count >= max(0, int(getattr(state, "budget_remaining", 0))):
-                    stream_halted = True
-                    return
-                name = block.get("name", "")
-                call_id = block.get("id", "")
-                raw_input = block.get("input", {})
-                if (
-                    not isinstance(name, str)
-                    or not name
-                    or not isinstance(call_id, str)
-                    or not call_id
-                    or call_id in stream_submitted_ids
-                    or not isinstance(raw_input, dict)
-                    or "_raw_arguments" in raw_input
-                    or name in config.resolve_terminal_outcomes()
-                ):
-                    stream_halted = True
-                    return
-                spec = tools._tools.get(name)
-                if spec is None or not spec.is_concurrent_safe(raw_input):
-                    stream_halted = True
-                    return
-                tc = ToolCall(tool=name, args=dict(raw_input), call_id=call_id)
-                t_ctx = make_tool_ctx(tc, step_num + stream_submitted_count, effective_llm)
-                stream_submitted_ids.add(call_id)
-                stream_submitted_count += 1
-                stream_executor.submit(tc, ctx=t_ctx)
-
-            def _on_stream_reset() -> bool:
-                return stream_submitted_count == 0
-
-            try:
-                llm_result = yield _CallLLM(
-                    effective_llm,
-                    prompt,
-                    {
-                        "max_tokens": config.max_tokens,
-                        "system_prompt": config.system_prompt,
-                        "temperature": config.temperature,
-                        "tools": tool_schemas,
-                        "native_policy": native_policy,
-                        "cancel_token": config.cancel_token,
-                        "max_continuations": config.max_turn_continuations,
-                        "cache_breakpoints": cache_bps,
-                        "generate_kwargs": config.generate_kwargs or None,
-                        "should_continue": lambda: not _deadline_expired(loop_ctx),
-                        "on_chunk": _emit_chunk if chunk_emitters else None,
-                        "on_tool_call": _on_stream_tool_call
-                        if stream_executor is not None
-                        else None,
-                        "on_stream_reset": _on_stream_reset
-                        if stream_executor is not None
-                        else None,
-                    },
-                )
-            except BaseException:
-                yield from _drain_unused_stream_executor()
-                raise
-            else:
-                if stream_executor is not None and not llm_result.ok:
-                    discarded_stream_receipts = yield from _drain_unused_stream_executor()
-            finally:
-                if llm_span is not None and config.tracer is not None:
-                    config.tracer.end_span(llm_span)
-
-            loop_ctx.native_tool_stats.record(llm_result)
-            llm_calls += llm_result.calls + (
-                0 if llm_result.native_attempted else llm_result.continuations
-            )
-            turn_usage_calls = _count_usage_calls(llm_result)
-            usage_calls += turn_usage_calls
-            _record_run_stats(state, llm_calls=llm_calls, usage_calls=usage_calls, config=config)
-            if _deadline_expired(loop_ctx) and turns is None:
-                yield from _drain_unused_stream_executor()
-                stop_reason = "deadline_exceeded"
-                done = True
-                break
-            state_metadata = getattr(state, "metadata", None)
-            if isinstance(state_metadata, dict) and loop_ctx.native_tool_stats.has_activity:
-                state_metadata["native_tool_stats"] = loop_ctx.native_tool_stats.to_dict()
-            llm_dur_ms = (time.perf_counter() - llm_t0) * 1000.0
-            if (
-                stream is not None
-                and _LLMCallEndEvent is not None
-                and (turns is None or not has_streaming_hook)
-            ):
-                stream.emit(
-                    _LLMCallEndEvent(
-                        step_num=step_num,
-                        model_turn_id=turns.turn_id if turns is not None else None,
-                        response_length=len(llm_result.text or ""),
-                        duration_ms=llm_dur_ms,
-                        usage=llm_result.usage
-                        or (
-                            (getattr(effective_llm, "last_usage", None) or {})
-                            if llm_result.ok
-                            else {}
-                        ),
-                    )
-                )
+        (
+            llm_result,
+            discarded_stream_receipts,
+            llm_calls,
+            usage_calls,
+            turn_usage_calls,
+            deadline_exceeded,
+        ) = yield from _run_primary_llm_turn_gen(
+            preflight_too_long=preflight_too_long,
+            estimated_tokens=estimated_tokens,
+            step_num=step_num,
+            prompt=prompt,
+            effective_llm=effective_llm,
+            config=config,
+            tools=tools,
+            tool_view=tool_view,
+            native_policy=native_policy,
+            hooks=hooks,
+            state=state,
+            loop_ctx=loop_ctx,
+            turns=turns,
+            rendered_memory=rendered_memory,
+            stream=stream,
+            has_streaming_hook=has_streaming_hook,
+            allow_speculative=allow_speculative,
+            make_stream_executor=make_stream_executor,
+            make_tool_ctx=make_tool_ctx,
+            active_stream_box=active_stream_box,
+            stream_state=stream_state,
+            drain_unused_stream_executor=_drain_unused_stream_executor,
+            llm_calls=llm_calls,
+            usage_calls=usage_calls,
+            LLMCallStartEventCls=_LLMCallStartEvent,
+            LLMCallEndEventCls=_LLMCallEndEvent,
+        )
+        if deadline_exceeded:
+            stop_reason = "deadline_exceeded"
+            done = True
+            break
 
         if not llm_result.ok and llm_result.is_prompt_too_long and config.reactive_recovery:
             llm_result, rec_calls = yield from _recover_prompt_gen(
@@ -2488,277 +2887,38 @@ def run_turn_machine(
         if not regular_calls:
             yield from _drain_unused_stream_executor()
         if regular_calls:
-            _set_run_lifecycle(loop_ctx, phase=RunPhase.DISPATCHING)
-
-            def _record_cancelled_settled_step(
-                tc_offset_idx: int, settled_call: Any, settled_res: Any
-            ) -> None:
-                c_step = step_num + tc_offset_idx
-                t_spec = tools._tools.get(settled_call.tool)
-                if not (t_spec and t_spec.free):
-                    state.queries_used += 1
-                d_mode = (
-                    "parallel"
-                    if config.concurrent_dispatch
-                    and t_spec is not None
-                    and t_spec.is_concurrent_safe(settled_call.args)
-                    else "serial"
-                )
-                s_obj = Step(
-                    number=c_step,
-                    tool_call=settled_call,
-                    tool_result=settled_res,
-                    metadata=_step_metadata(settled_call, dispatch_mode=d_mode),
-                )
-                if t_spec and t_spec.free and settled_res.error is None:
-                    s_obj.metadata["budget_free"] = True
-                state.steps.append(s_obj)
-                s_ents = extract_entities(settled_res.data)
-                all_step_entities.extend(s_ents)
-                s_findings, s_highlights = extract_step_metadata(state, c_step)
-                history.record_step(
-                    s_obj,
-                    theory=settled_call.args.get("__theory__", ""),
-                    entities=s_ents,
-                    findings=s_findings,
-                    highlights=s_highlights,
-                    recall_key=settled_res.result_key or "",
-                )
-
-            groups = (
-                [regular_calls]
-                if config.concurrent_dispatch
-                else [[tc_item] for tc_item in regular_calls]
+            stop_reason, hook_requested_stop, done = yield from _dispatch_regular_calls_gen(
+                regular_calls=regular_calls,
+                done_idx=done_idx,
+                step_num=step_num,
+                tools=tools,
+                config=config,
+                hooks=hooks,
+                state=state,
+                session_log=session_log,
+                context=context,
+                loop_ctx=loop_ctx,
+                task=task,
+                effective_llm=effective_llm,
+                history=history,
+                extract_entities=extract_entities,
+                extract_step_metadata=extract_step_metadata,
+                all_step_entities=all_step_entities,
+                post_dispatch_parts=post_dispatch_parts,
+                checkpoint_store=checkpoint_store,
+                checkpoint_state=checkpoint_state,
+                policy_checkpoint_metadata=_policy_checkpoint_metadata,
+                make_tool_ctx=make_tool_ctx,
+                save_step_checkpoint=_save_step_checkpoint,
+                stream=stream,
+                stream_state=stream_state,
+                active_stream_box=active_stream_box,
+                stop_reason=stop_reason,
+                hook_requested_stop=hook_requested_stop,
+                ToolDispatchEventCls=_ToolDispatchEvent,
+                ToolResultEventCls=_ToolResultEvent,
+                StepEndEventCls=_StepEndEvent,
             )
-            pre_streamed_calls = (
-                stream_executor.submitted_calls() if stream_executor is not None else {}
-            )
-            if stream_executor is not None:
-                raw_streamed = yield _DrainStreamExecutor(stream_executor)
-                stream_consumed = True
-                if active_stream_box is not None:
-                    active_stream_box[0] = None
-                pre_streamed = {r.call_id: r for r in raw_streamed if r.call_id is not None}
-            else:
-                stream_consumed = True
-                pre_streamed = {}
-
-            dispatched_triples: list[tuple[int, Any, Any, bool]] = []
-            offset = 0
-            for group in groups:
-                group_step = step_num + offset
-                intercepted = yield from _intercept_tool_calls_gen(
-                    group, hooks, state, session_log, context, group_step
-                )
-                post_dispatch_parts.extend(intercepted.extra_context)
-                dispatch_items = [
-                    (index, call)
-                    for index, call in enumerate(group)
-                    if index not in intercepted.intercepted
-                ]
-                calls_to_dispatch = [call for _, call in dispatch_items]
-                if calls_to_dispatch:
-                    if checkpoint_store is not None:
-                        pending_step_no = group_step + len(group) - 1
-                        pending_cp = _pending_dispatch_checkpoint(
-                            **build_pending_dispatch_kwargs(
-                                loop_ctx,
-                                calls=list(group),
-                                dispatching=list(calls_to_dispatch),
-                                step_number=pending_step_no,
-                                task=task,
-                                checkpoint_state=checkpoint_state,
-                                ckpt_store=checkpoint_store,
-                                policy_checkpoint_metadata=_policy_checkpoint_metadata,
-                                include_tool_results=False,
-                            )
-                        )
-                        yield _SaveCheckpoint(
-                            lambda pcp=pending_cp, ps=pending_step_no: checkpoint_store.save(
-                                replace(
-                                    pcp, tool_results_store=loop_ctx.tools.checkpoint_results()
-                                ),
-                                key=f"step_{ps}_pending",
-                            )
-                        )
-                    reused_by_pos: dict[int, Any] = {}
-                    remaining_calls: list[Any] = []
-                    remaining_contexts: list[Any] = []
-                    remaining_indices: list[int] = []
-                    for pos, (index, call) in enumerate(dispatch_items):
-                        sub_call = (
-                            pre_streamed_calls.get(call.call_id)
-                            if call.call_id is not None
-                            else None
-                        )
-                        if (
-                            call.call_id is not None
-                            and call.call_id in pre_streamed
-                            and sub_call is not None
-                            and sub_call.tool == call.tool
-                            and sub_call.args == call.args
-                        ):
-                            reused_by_pos[pos] = pre_streamed.pop(call.call_id)
-                        else:
-                            remaining_calls.append(call)
-                            remaining_indices.append(index)
-                            remaining_contexts.append(
-                                make_tool_ctx(call, group_step + index, effective_llm)
-                            )
-                    if not remaining_calls:
-                        results = [reused_by_pos[p] for p in range(len(calls_to_dispatch))]
-                    else:
-                        results = yield _DispatchRegularBatch(
-                            tools=tools,
-                            config=config,
-                            remaining_calls=remaining_calls,
-                            remaining_contexts=remaining_contexts,
-                            remaining_indices=remaining_indices,
-                            reused_by_pos=reused_by_pos,
-                            dispatch_items=dispatch_items,
-                            offset=offset,
-                            record_settled_cb=_record_cancelled_settled_step,
-                        )
-                else:
-                    results = []
-
-                dispatch_results = iter(results)
-                dispatched_triples.clear()
-                for index, call in enumerate(group):
-                    was_intercepted = index in intercepted.intercepted
-                    res_item = (
-                        intercepted.intercepted[index]
-                        if was_intercepted
-                        else next(dispatch_results)
-                    )
-                    dispatched_triples.append((offset + index, call, res_item, was_intercepted))
-                offset += len(group)
-
-                broke_serial = False
-                for tc_idx, tool_call, tool_result, was_intercepted in dispatched_triples:
-                    cur_step = step_num + tc_idx
-                    tool_spec = tools._tools.get(tool_call.tool)
-                    if not (tool_spec and tool_spec.free) and not was_intercepted:
-                        state.queries_used += 1
-
-                    dispatch_mode = (
-                        "parallel"
-                        if config.concurrent_dispatch
-                        and tool_spec is not None
-                        and tool_spec.is_concurrent_safe(tool_call.args)
-                        else "serial"
-                    )
-                    event_metadata = _step_metadata(tool_call, dispatch_mode=dispatch_mode).get(
-                        "turn", {}
-                    )
-
-                    if stream is not None and _ToolDispatchEvent is not None:
-                        stream.emit(
-                            _ToolDispatchEvent(
-                                step_num=cur_step,
-                                tool_name=tool_call.tool,
-                                args_summary=_summarize_args_dict(tool_call.args),
-                                metadata=event_metadata,
-                            )
-                        )
-
-                    pd = yield from _run_post_dispatch_hooks_gen(
-                        tool_call,
-                        tool_result,
-                        hooks,
-                        state,
-                        session_log,
-                        context,
-                        cur_step,
-                    )
-                    tool_result = pd.tool_result
-                    post_dispatch_parts.extend(pd.extra_context)
-                    if pd.stop_reason is not None:
-                        stop_reason = pd.stop_reason
-                        hook_requested_stop = True
-
-                    step = Step(
-                        number=cur_step,
-                        tool_call=tool_call,
-                        tool_result=tool_result,
-                        metadata=_step_metadata(tool_call, dispatch_mode=dispatch_mode),
-                    )
-                    if (
-                        tool_spec
-                        and tool_spec.free
-                        and not was_intercepted
-                        and tool_result.error is None
-                    ):
-                        step.metadata["budget_free"] = True
-
-                    yield _AppendStep(state, step)
-                    step_entities = commit_step_to_history(
-                        step=step,
-                        cur_step=cur_step,
-                        state=state,
-                        history=history,
-                        extract_entities=extract_entities,
-                        extract_step_metadata=extract_step_metadata,
-                        all_step_entities=all_step_entities,
-                        already_appended=True,
-                    )
-
-                    if stream is not None and _ToolResultEvent is not None:
-                        stream.emit(
-                            _ToolResultEvent(
-                                step_num=cur_step,
-                                tool_name=tool_result.tool,
-                                duration_ms=tool_result.duration_ms,
-                                has_error=tool_result.error is not None,
-                                metadata=event_metadata,
-                            )
-                        )
-                    if stream is not None and _StepEndEvent is not None:
-                        stream.emit(
-                            _StepEndEvent(
-                                step_num=cur_step,
-                                classification="continue",
-                                new_entities_count=len(step_entities),
-                                metadata=event_metadata,
-                            )
-                        )
-                    yield from _notify_post_step_gen(hooks, state, session_log, cur_step)
-                    yield from _save_step_checkpoint(cur_step)
-                    yield _YieldStep(step)
-
-                    if not config.concurrent_dispatch:
-                        reason = None
-                        if _deadline_expired(loop_ctx):
-                            reason = "deadline_exceeded"
-                        elif config.cancel_token is not None and config.cancel_token.is_cancelled:
-                            reason = "cancelled"
-                        elif tc_idx + 1 < len(regular_calls) or done_idx is not None:
-                            reason = yield from _post_step_stop_reason_gen(
-                                hooks,
-                                state=state,
-                                session_log=session_log,
-                                context=context,
-                                step_num=cur_step,
-                                new_entities=len(step_entities),
-                                requested_reason=stop_reason if hook_requested_stop else None,
-                            )
-                        if reason is not None:
-                            stop_reason = reason
-                            done = True
-                            broke_serial = True
-                            break
-                if broke_serial:
-                    break
-
-            state_meta = getattr(state, "metadata", None)
-            if pre_streamed and isinstance(state_meta, dict):
-                leftovers = [
-                    {**r.to_dict(), "unmatched_speculative": True}
-                    for r in pre_streamed.values()
-                    if r.metadata.get("execution_status") != "not_executed"
-                ]
-                if leftovers:
-                    state_meta.setdefault("speculative_tool_receipts", []).extend(leftovers)
 
         if not config.concurrent_dispatch and done:
             break

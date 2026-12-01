@@ -122,7 +122,7 @@ See [provider recipes](recipes.md) for Ollama, Groq, Together, and explicit clie
 ```bash
 export LOOPLET_PROVIDER=anthropic
 export ANTHROPIC_API_KEY=...
-export ANTHROPIC_MODEL=claude-sonnet-4-20250514
+export ANTHROPIC_MODEL=claude-sonnet-4-6
 ```
 
 ```python

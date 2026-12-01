@@ -581,6 +581,7 @@ class AgentPreset:
         session_log: Any = None,
         conversation: Any = None,
         stream: Any = None,
+        images: Sequence[str] | None = None,
         extra_hooks: Iterable[Any] = (),
     ) -> Any:
         """Drive ``composable_loop`` with this preset's wiring.
@@ -609,6 +610,7 @@ class AgentPreset:
                 session_log=session_log,
                 conversation=conversation,
                 stream=stream,
+                images=images,
             )
         except BaseException:
             self._release_failed_claim()
@@ -631,6 +633,7 @@ class AgentPreset:
         session_log: Any = None,
         conversation: Any = None,
         stream: Any = None,
+        images: Sequence[str] | None = None,
         extra_hooks: Iterable[Any] = (),
     ) -> Any:
         """Drive the async loop with this preset's wiring."""
@@ -649,6 +652,7 @@ class AgentPreset:
                 session_log=session_log,
                 conversation=conversation,
                 stream=stream,
+                images=images,
             )
         except BaseException:
             self._release_failed_claim()

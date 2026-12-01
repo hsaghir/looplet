@@ -1,0 +1,19 @@
+Eval run diff
+Status: INVALID (valid=false, before=pass, after=fail, exit_code=2)
+Policy: threshold=0.50 (each side assessed against its own recorded grader inventory)
+Scope: outcome diff only; inspect cartridge/source diff separately. Differences do not imply promotion or equivalence.
+
+Summary:
+  before: state=pass valid=true cases=1 graders=2 inventory=present
+  after:  state=fail valid=false cases=1 graders=2 inventory=present
+
+Integrity / validity failures:
+  ! after: case_alpha/collector:pytest: collector error
+
+Cases:
+  case case_alpha:
+    collectors:
+      ~ collector:pytest: ok -> collector_error
+    graders:
+      ~ eval_tests [required]: pass (score=1.00, label=pass) -> explicit_fail (score=0.00, label=fail)
+    (1 unchanged grader(s) suppressed)

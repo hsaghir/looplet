@@ -309,6 +309,33 @@ class _TraceBlobStore:
                 _atomic_write(dst_path, text, sync=False)
         self._written.add((mroot, digest))
 
+    def export_to(self, target_root: Path) -> "_TraceBlobStore":
+        """Return a store rooted at ``target_root`` carrying over any written blobs."""
+        if self.blob_root == target_root:
+            return self
+        dest = _TraceBlobStore(target_root)
+        with self._lock:
+            src_root = self.blob_root
+            if src_root.is_dir():
+                dest_root = dest._ensure_dir_unlocked(target_root)
+                for src_file in sorted(src_root.iterdir(), key=lambda p: p.name):
+                    if (
+                        not src_file.is_file()
+                        or src_file.is_symlink()
+                        or src_file.suffix != ".json"
+                    ):
+                        continue
+                    dst_file = _artifact_path(dest_root, src_file.name)
+                    if not dst_file.exists():
+                        try:
+                            os.link(src_file, dst_file)
+                        except OSError:
+                            _atomic_write(
+                                dst_file, src_file.read_text(encoding="utf-8"), sync=False
+                            )
+                    dest._written.add((dest_root, src_file.stem))
+        return dest
+
     def put_unlocked(self, item: Any, *, sync: bool = False, mirror: bool = False) -> str:
         root = self._ensure_dir_unlocked(self.blob_root)
         try:
@@ -1571,8 +1598,8 @@ class _RecordingBase:
         return _redact_value(value, self._redact)
 
     def _ensure_blob_store(self, root: Path) -> _TraceBlobStore:
-        if self._blob_store is not None and self._blob_store.blob_root == root / "blobs":
-            return self._blob_store
+        if self._blob_store is not None:
+            return self._blob_store.export_to(root / "blobs")
         return _TraceBlobStore(root / "blobs")
 
     def _write_attempt(self, attempt_id: str, kind: str, value: dict[str, Any]) -> dict[str, Any]:
@@ -3369,8 +3396,8 @@ class TrajectoryRecorder:
     # ── disk IO ─────────────────────────────────────────────────
 
     def _ensure_blob_store(self, root: Path) -> _TraceBlobStore:
-        if self._blob_store is not None and self._blob_store.blob_root == root / "blobs":
-            return self._blob_store
+        if self._blob_store is not None:
+            return self._blob_store.export_to(root / "blobs")
         if self._recording_llm is not None:
             return self._recording_llm._ensure_blob_store(root)
         return _TraceBlobStore(root / "blobs")

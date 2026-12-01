@@ -139,7 +139,7 @@ composable_loop(llm, tools, state, config, hooks)
 | `loop` | Core loop engine | `composable_loop`, `LoopConfig`, `LoopHook`, `DomainAdapter` |
 | `types` | Data types & protocols | `Step`, `ToolCall`, `ToolResult`, `LLMBackend`, `DefaultState`, `ToolContext`, `CancelToken` |
 | `tools` | Tool schema inference, registry & dispatch | `@tool`, `tools_from`, `BaseToolRegistry`, `ToolSpec` |
-| `backends` | LLM adapters | `OpenAIBackend`, `AnthropicBackend`, `AsyncOpenAIBackend` |
+| `backends` | LLM adapters | `OpenAIBackend`, `OpenAIResponsesBackend`, `AnthropicBackend`, `AsyncOpenAIBackend`, `GeminiBackend`, `AsyncGeminiBackend` |
 | `permissions` | Declarative permission engine | `PermissionEngine`, `PermissionHook`, `PermissionRule` |
 | `compact` | Context management | `DefaultCompactService`, `compact_chain`, `PruneToolResults`, `SummarizeCompact`, `TruncateCompact` |
 | `checkpoint` | Crash-resume | `FileCheckpointStore`, `resume_loop_state` |
@@ -147,7 +147,7 @@ composable_loop(llm, tools, state, config, hooks)
 | `skills` | Composable bundles | `Skill` |
 | `subagent` | Sub-agent spawning | `run_sub_loop`, `clone_tools_excluding` |
 | `mcp` | MCP server adapter | `MCPToolAdapter` |
-| `evals` | Evaluation system | `EvalHook`, `EvalContext`, `eval_discover`, `eval_run` |
+| `evals` | Evaluation system | `EvalHook`, `EvalContext`, `eval_discover`, `eval_run`, `diff_eval_runs`, `EvalRunDiff` |
 | `provenance` | Trajectory recording | `ProvenanceSink`, `TrajectoryRecorder` |
 | `testing` | Mock backends | `MockLLMBackend`, `AsyncMockLLMBackend` |
 | `presets` | One-liner agent setup | `coding_agent_preset`, `research_agent_preset`, `minimal_preset` |

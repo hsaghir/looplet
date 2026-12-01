@@ -1,0 +1,20 @@
+Eval run diff
+Status: INVALID (valid=false, before=pass, after=pass, exit_code=2)
+Policy: threshold=0.50 (each side assessed against its own recorded grader inventory)
+Scope: outcome diff only; inspect cartridge/source diff separately. Differences do not imply promotion or equivalence.
+
+Summary:
+  before: state=pass valid=true cases=1 graders=2 inventory=present
+  after:  state=pass valid=true cases=1 graders=1 inventory=present
+
+Grader inventory changes:
+  - eval_safety [REMOVED REQUIRED]
+
+Integrity / validity failures:
+  ! required grader removed in after run: eval_safety
+
+Cases:
+  case case_alpha:
+    graders:
+      - eval_safety [was required]: was pass (score=1.00, label=pass)
+    (1 unchanged grader(s) suppressed)

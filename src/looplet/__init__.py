@@ -118,6 +118,7 @@ if TYPE_CHECKING:
         last_accepted_done,
         last_rejected_done,
     )
+    from looplet.eval_diff import EvalRunDiff, diff_eval_runs
     from looplet.evals import (
         CARTRIDGE_CASES_SUBPATH,
         CARTRIDGE_EVALS_SUBPATH,
@@ -440,6 +441,7 @@ _EXPORT_MODULES: dict[str, tuple[str, ...]] = {
         "save_eval_run",
         "seed_case_workspace",
     ),
+    "looplet.eval_diff": ("EvalRunDiff", "diff_eval_runs"),
     "looplet.events": ("EventPayload", "LifecycleEvent"),
     "looplet.execution_session": ("ExecutionSession",),
     "looplet.harness": ("ResolvedHarness", "resolve_harness"),
@@ -778,6 +780,8 @@ __all__ = [
     "load_evals",
     "load_cartridge_evals",
     "EvalRunRecord",
+    "EvalRunDiff",
+    "diff_eval_runs",
     "save_eval_run",
     "load_eval_run",
     "seed_case_workspace",

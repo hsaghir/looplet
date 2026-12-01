@@ -1,0 +1,7 @@
+Eval run diff
+Status: INVALID (valid=false, before=error, after=error, exit_code=2)
+Policy: threshold=0.50 (each side assessed against its own recorded grader inventory)
+Scope: outcome diff only; inspect cartridge/source diff separately. Differences do not imply promotion or equivalence.
+
+Integrity / validity failures:
+  ! after: malformed evals.json

@@ -504,13 +504,18 @@ Use a fresh preset for another run.
 | API                      | Import                                                | Notes                                                               |
 | ------------------------ | ----------------------------------------------------- | ------------------------------------------------------------------- |
 | `OpenAIBackend`          | `from looplet import OpenAIBackend`                   | Sync OpenAI and OpenAI-compatible adapter with native tool support. |
+| `OpenAIResponsesBackend` | `from looplet import OpenAIResponsesBackend`          | Sync OpenAI Responses API adapter (`transport="http"` or `"websocket"`). |
+| `AsyncOpenAIResponsesBackend` | `from looplet.backends import AsyncOpenAIResponsesBackend` | Async OpenAI Responses API adapter (`transport="http"` or `"websocket"`). |
 | `AnthropicBackend`       | `from looplet import AnthropicBackend`                | Sync Anthropic adapter with native tool support.                    |
+| `GeminiBackend`          | `from looplet import GeminiBackend`                   | Sync Google Gemini (`google-genai`) adapter (`looplet[gemini]`).    |
+| `AsyncGeminiBackend`     | `from looplet import AsyncGeminiBackend`              | Async Google Gemini (`google-genai`) adapter (`looplet[gemini]`).   |
 | `AsyncOpenAIBackend`     | `from looplet.backends import AsyncOpenAIBackend`     | Async OpenAI-compatible adapter.                                    |
 | `OpenAIStreamingBackend` | `from looplet.backends import OpenAIStreamingBackend` | OpenAI adapter exposing token chunks.                               |
 | `LLMBackend`             | `from looplet import LLMBackend`                      | Runtime-checkable shape for custom synchronous backends.            |
 | `ResilientBackend`       | `from looplet import ResilientBackend`                | Sync retry, backoff, and caller-side timeout wrapper.               |
 
-Install provider extras separately. See [install and configure](install.md).
+Install provider extras separately (`pip install "looplet[openai]"`, `"looplet[anthropic]"`, `"looplet[gemini]"`). See [install and configure](install.md).
+All provider backends accept an optional `images: Sequence[str] | None = None` parameter on `generate`, `generate_with_tools`, `stream`, and `stream_with_tools` for data URLs or HTTP(S) image URLs.
 
 `ResilientBackend` is synchronous.
 After a timeout, the caller stops its wait for the worker.
@@ -717,6 +722,7 @@ See the [async-host pattern](evals.md#async-hosts) for a complete example and va
 | `run_cartridge_evals_async(...)`                  | Native async sibling of `run_cartridge_evals()` for concurrent async backends and tools.                  |
 | `load_trace_events(...)` / `load_trajectory(...)` | Read and rehydrate consolidated `trace.jsonl` streams, `blobs/`, and crashed or completed trajectories.   |
 | `save_eval_run(...)` / `load_eval_run(...)`       | Persist and restore one self-contained eval record.                                                       |
+| `diff_eval_runs(before, after, ...)` / `EvalRunDiff` | Deterministic, redaction-preserving outcome diff between two saved eval runs (`looplet eval diff`).    |
 
 Use `looplet eval init --python` for a runnable pytest starter and `looplet eval check` for trusted definition validation.
 Definition validation does not execute the agent or prove its correctness.

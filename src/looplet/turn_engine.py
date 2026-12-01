@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from looplet.loop import LoopConfig
+    from looplet.types import ToolCall
 
 logger = logging.getLogger(__name__)
 
@@ -858,6 +859,612 @@ def _recover_prompt_gen(
     return llm_result, extra_calls
 
 
+def _record_parse_error_step_gen(
+    *,
+    step_num: int,
+    raw_response: Any,
+    error_message: str,
+    state: Any,
+    history: Any,
+    hooks: list[Any],
+    session_log: Any,
+    context: Any,
+    save_step_checkpoint: Callable[[int], Generator[Any, Any, None]],
+    hook_requested_stop: bool,
+    stop_reason: str,
+) -> Generator[Any, Any, tuple[str, bool]]:
+    """Record a __parse_error__ step, yield it, and check post-step stop hooks."""
+    from looplet.parse import to_text  # noqa: PLC0415
+    from looplet.types import Step, ToolCall, ToolResult  # noqa: PLC0415
+
+    tc = ToolCall(tool="__parse_error__", reasoning=(to_text(raw_response) or "")[:200])
+    tr = ToolResult(
+        tool="__parse_error__",
+        args_summary="",
+        data=None,
+        error=error_message,
+    )
+    step = Step(number=step_num, tool_call=tc, tool_result=tr)
+    yield _AppendStep(state, step)
+    history.record_step(step, theory="", entities=[], findings=[], highlights=[], recall_key="")
+    yield from _notify_post_step_gen(hooks, state, session_log, step_num)
+    yield from save_step_checkpoint(step_num)
+    yield _YieldStep(step)
+    reason = yield from _post_step_stop_reason_gen(
+        hooks,
+        state=state,
+        session_log=session_log,
+        context=context,
+        step_num=step_num,
+        new_entities=0,
+        requested_reason=stop_reason if hook_requested_stop else None,
+    )
+    if reason is not None:
+        return reason, True
+    return stop_reason, False
+
+
+def _handle_parse_failure_gen(
+    *,
+    step_num: int,
+    raw_response: Any,
+    prompt: str,
+    effective_llm: Any,
+    config: LoopConfig,
+    state: Any,
+    history: Any,
+    hooks: list[Any],
+    session_log: Any,
+    context: Any,
+    turns: Any,
+    native_policy: Any,
+    consecutive_parse_failures: int,
+    hook_requested_stop: bool,
+    stop_reason: str,
+    llm_calls: int,
+    usage_calls: int,
+    post_dispatch_parts: list[str],
+    save_step_checkpoint: Callable[[int], Generator[Any, Any, None]],
+    drain_unused_stream_executor: Callable[[], Generator[Any, Any, Any]],
+) -> Generator[Any, Any, tuple[str, bool, bool, int, int, list[ToolCall]]]:
+    """Attempt parse recovery or emit a __parse_error__ step.
+
+    Returns ``(stop_reason, done, should_continue, llm_calls, usage_calls, tool_calls)``.
+    """
+    from looplet.loop import (  # noqa: PLC0415
+        _accumulate_step_usage,
+        _count_usage_calls,
+        _record_run_stats,
+    )
+    from looplet.parse import parse_multi_tool_calls, to_text  # noqa: PLC0415
+    from looplet.recovery import FailureScenario  # noqa: PLC0415
+    from looplet.scaffolding import (  # noqa: PLC0415
+        PARSE_RECOVERY_MAX,
+        build_parse_recovery_prompt,
+    )
+
+    tool_calls: list[ToolCall] = []
+    if config.recovery_registry is not None:
+        rec_action = config.recovery_registry.attempt_recovery(
+            FailureScenario.PARSE_ERROR,
+            {"step": step_num, "raw_response": raw_response},
+        )
+        if rec_action is not None and rec_action.action_type == "abort":
+            logger.warning("Recovery registry aborted parse recovery at step %d", step_num)
+            new_reason, should_break = yield from _record_parse_error_step_gen(
+                step_num=step_num,
+                raw_response=raw_response,
+                error_message=f"Parse error - recovery aborted: {rec_action.message}",
+                state=state,
+                history=history,
+                hooks=hooks,
+                session_log=session_log,
+                context=context,
+                save_step_checkpoint=save_step_checkpoint,
+                hook_requested_stop=hook_requested_stop,
+                stop_reason=stop_reason,
+            )
+            return new_reason, should_break, not should_break, llm_calls, usage_calls, tool_calls
+        if rec_action is not None and rec_action.message:
+            post_dispatch_parts.append(rec_action.message)
+
+    if (
+        not hook_requested_stop
+        and consecutive_parse_failures <= PARSE_RECOVERY_MAX
+        and (not native_policy.enabled or native_policy.demoted)
+    ):
+        logger.warning(
+            "Parse failure %d/%d at step %d - attempting recovery",
+            consecutive_parse_failures,
+            PARSE_RECOVERY_MAX,
+            step_num,
+        )
+        recovery_prompt = build_parse_recovery_prompt(prompt, to_text(raw_response) or "")
+        recovery_result = yield _CallLLM(
+            effective_llm,
+            recovery_prompt,
+            {
+                "max_tokens": config.max_tokens,
+                "system_prompt": config.system_prompt,
+                "temperature": config.recovery_temperature,
+                "cancel_token": config.cancel_token,
+                "generate_kwargs": config.generate_kwargs or None,
+            },
+        )
+        llm_calls += 1
+        usage_calls += _count_usage_calls(recovery_result)
+        if turns is None:
+            _accumulate_step_usage(
+                state,
+                recovery_result.usage
+                or (getattr(effective_llm, "last_usage", None) if recovery_result.ok else None),
+            )
+        _record_run_stats(state, llm_calls=llm_calls, usage_calls=usage_calls)
+        if recovery_result.ok:
+            tool_calls = parse_multi_tool_calls(recovery_result.text)
+
+    if not tool_calls:
+        yield from drain_unused_stream_executor()
+        logger.warning("Unparseable LLM response at step %d after recovery", step_num)
+        err_msg = (
+            "Native tool protocol error: expected structured tool_use block; "
+            f"received {(to_text(raw_response) or '')[:200]}"
+            if native_policy.enabled and not native_policy.demoted
+            else f"Could not parse JSON: {(to_text(raw_response) or '')[:200]}"
+        )
+        new_reason, should_break = yield from _record_parse_error_step_gen(
+            step_num=step_num,
+            raw_response=raw_response,
+            error_message=err_msg,
+            state=state,
+            history=history,
+            hooks=hooks,
+            session_log=session_log,
+            context=context,
+            save_step_checkpoint=save_step_checkpoint,
+            hook_requested_stop=hook_requested_stop,
+            stop_reason=stop_reason,
+        )
+        return new_reason, should_break, not should_break, llm_calls, usage_calls, tool_calls
+
+    return stop_reason, False, False, llm_calls, usage_calls, tool_calls
+
+
+def _handle_done_sentinel_gen(
+    *,
+    done_idx: int,
+    tool_calls: list[ToolCall],
+    step_num: int,
+    hooks: list[Any],
+    state: Any,
+    session_log: Any,
+    context: Any,
+    config: LoopConfig,
+    tools: Any,
+    effective_llm: Any,
+    loop_ctx: Any,
+    task: Any,
+    checkpoint_store: Any,
+    checkpoint_state: Any,
+    policy_checkpoint_metadata: Any,
+    build_pending_dispatch_kwargs: Callable[..., dict[str, Any]],
+    make_tool_ctx: Callable[[ToolCall, int, Any], Any],
+    stream: Any,
+    history: Any,
+    build_final_trace: bool,
+    post_dispatch_parts: list[str],
+    save_step_checkpoint: Callable[..., Generator[Any, Any, None]],
+    ToolDispatchEventCls: Any,
+    ToolResultEventCls: Any,
+    StepEndEventCls: Any,
+    LECls: Any,
+) -> Generator[Any, Any, tuple[bool, str, str | None, bool]]:
+    """Evaluate quality gates and dispatch the terminal done() tool call.
+
+    Returns ``(done, stop_reason, quality_gate_message, should_continue)``.
+    """
+    from looplet.checkpoint import _pending_dispatch_checkpoint  # noqa: PLC0415
+    from looplet.hook_decision import HookDecision, normalize_hook_return  # noqa: PLC0415
+    from looplet.loop import (  # noqa: PLC0415
+        _completion_gate_warning,
+        _normalize_done_rejection,
+        _rejected_terminal_step,
+        _set_run_lifecycle,
+        _terminal_step_metadata,
+    )
+    from looplet.tools import _summarize_args_dict  # noqa: PLC0415
+    from looplet.types import RunPhase, RunStatus, Step, ToolResult  # noqa: PLC0415
+
+    _set_run_lifecycle(loop_ctx, phase=RunPhase.FINALIZING)
+    tool_call = tool_calls[done_idx]
+    cur_step = step_num + done_idx
+    quality_gate_message: str | None = None
+
+    gate_warning: str | None = None
+    for hook in hooks:
+        if hasattr(hook, "check_done"):
+            try:
+                w = yield _CallHook(
+                    hook,
+                    "check_done",
+                    (state, session_log, context, cur_step),
+                    optional_kwargs={"tool_call": tool_call},
+                )
+                cd_decision = normalize_hook_return(w, slot="check_done")
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "check_done hook %s raised; rejecting done()",
+                    type(hook).__name__,
+                )
+                cd_decision = HookDecision(
+                    block=(
+                        f"Quality gate {type(hook).__name__} failed; "
+                        "the final answer was not accepted."
+                    ),
+                    metadata={"hook_error": True},
+                )
+            if cd_decision is not None:
+                yield from _emit_hook_decision_gen(
+                    hooks,
+                    decision=cd_decision,
+                    hook_slot="check_done",
+                    hook_name=type(hook).__name__,
+                    step_num=cur_step,
+                    state=state,
+                    session_log=session_log,
+                    context=context,
+                )
+            if cd_decision is not None and cd_decision.is_block():
+                gate_warning = cd_decision.block or "blocked by hook"
+                break
+
+    gate_warning = _completion_gate_warning(config, tool_call, gate_warning)
+    done_metadata = _terminal_step_metadata(tool_call, tool_calls[done_idx + 1 :])
+
+    if stream is not None and ToolDispatchEventCls is not None:
+        stream.emit(
+            ToolDispatchEventCls(
+                step_num=cur_step,
+                tool_name=tool_call.tool,
+                args_summary=_summarize_args_dict(tool_call.args),
+                metadata=done_metadata.get("turn", {}),
+            )
+        )
+
+    if gate_warning is not None:
+        logger.info("Quality gate rejected done() at step %d", step_num)
+        quality_gate_message = gate_warning
+        step = _rejected_terminal_step(tool_call, cur_step, gate_warning, done_metadata)
+        tool_result = step.tool_result
+        yield _AppendStep(state, step)
+        if stream is not None and ToolResultEventCls is not None:
+            stream.emit(
+                ToolResultEventCls(
+                    step_num=cur_step,
+                    tool_name=tool_result.tool,
+                    duration_ms=tool_result.duration_ms,
+                    has_error=tool_result.error is not None,
+                    metadata=done_metadata.get("turn", {}),
+                )
+            )
+        if stream is not None and StepEndEventCls is not None:
+            stream.emit(
+                StepEndEventCls(
+                    step_num=cur_step,
+                    classification="rejected",
+                    new_entities_count=0,
+                    metadata=done_metadata.get("turn", {}),
+                )
+            )
+        history.record_step(
+            step,
+            theory="",
+            entities=[],
+            findings=[],
+            highlights=[],
+            recall_key=tool_result.result_key or "",
+        )
+        yield from _notify_post_step_gen(hooks, state, session_log, cur_step)
+        yield from save_step_checkpoint(cur_step)
+        yield _YieldStep(step)
+        return False, "", quality_gate_message, False
+
+    done_ctx = make_tool_ctx(tool_call, cur_step, effective_llm)
+    if (
+        checkpoint_store is not None
+        and tool_call.metadata.get("completion_source") != "assistant_message"
+    ):
+        done_pending_cp = _pending_dispatch_checkpoint(
+            **build_pending_dispatch_kwargs(
+                loop_ctx,
+                calls=[tool_call],
+                dispatching=[tool_call],
+                step_number=cur_step,
+                task=task,
+                checkpoint_state=checkpoint_state,
+                ckpt_store=checkpoint_store,
+                policy_checkpoint_metadata=policy_checkpoint_metadata,
+                include_tool_results=False,
+            )
+        )
+        cs_done = cur_step
+        yield _SaveCheckpoint(
+            lambda dpcp=done_pending_cp, csd=cs_done: checkpoint_store.save(
+                replace(dpcp, tool_results_store=loop_ctx.tools.checkpoint_results()),
+                key=f"step_{csd}_pending",
+            )
+        )
+    if tool_call.metadata.get("completion_source") == "assistant_message":
+        tool_result = ToolResult(
+            tool=tool_call.tool,
+            args_summary="assistant message",
+            data=dict(tool_call.args),
+        )
+    else:
+        tool_result = yield _DispatchSingleTool(tools, tool_call, done_ctx)
+    _normalize_done_rejection(tool_result)
+
+    pd_done = yield from _run_post_dispatch_hooks_gen(
+        tool_call,
+        tool_result,
+        hooks,
+        state,
+        session_log,
+        context,
+        cur_step,
+        emit_lifecycle=False,
+    )
+    tool_result = pd_done.tool_result
+    rejection_reason = _normalize_done_rejection(tool_result)
+    rejected_done = rejection_reason is not None
+    done_metadata["terminal_accepted"] = not rejected_done
+    if rejection_reason is not None:
+        quality_gate_message = rejection_reason
+        if not build_final_trace:
+            post_dispatch_parts.append(rejection_reason)
+
+    step = Step(
+        number=cur_step,
+        tool_call=tool_call,
+        tool_result=tool_result,
+        metadata=done_metadata,
+    )
+    yield _AppendStep(state, step)
+    if stream is not None and ToolResultEventCls is not None:
+        stream.emit(
+            ToolResultEventCls(
+                step_num=cur_step,
+                tool_name=tool_result.tool,
+                duration_ms=tool_result.duration_ms,
+                has_error=tool_result.error is not None,
+                metadata=done_metadata.get("turn", {}),
+            )
+        )
+    if stream is not None and StepEndEventCls is not None:
+        stream.emit(
+            StepEndEventCls(
+                step_num=cur_step,
+                classification="rejected" if rejected_done else "done",
+                new_entities_count=0,
+                metadata=done_metadata.get("turn", {}),
+            )
+        )
+    history.record_step(
+        step,
+        theory=tool_call.args.get("__theory__", ""),
+        entities=[],
+        findings=[],
+        highlights=[],
+        recall_key=tool_result.result_key or "",
+    )
+    if rejected_done:
+        yield from _notify_post_step_gen(hooks, state, session_log, cur_step)
+        yield from save_step_checkpoint(cur_step)
+        yield _YieldStep(step)
+        return False, "", quality_gate_message, True
+
+    _set_run_lifecycle(
+        loop_ctx,
+        status=RunStatus.COMPLETED,
+        phase=RunPhase.TERMINAL,
+        termination_reason="done",
+        terminal_tool=tool_call.tool,
+    )
+    yield from _notify_post_step_gen(hooks, state, session_log, cur_step)
+    yield from save_step_checkpoint(cur_step, status="done")
+    yield from _emit_event_gen(
+        hooks,
+        LECls.DONE_ACCEPTED,
+        step_num=cur_step,
+        state=state,
+        session_log=session_log,
+        context=context,
+        tool_call=tool_call,
+        tool_result=tool_result,
+    )
+    yield _YieldStep(step)
+    return True, "done", quality_gate_message, False
+
+
+def _finalize_turn_machine_gen(
+    *,
+    stop_reason: str,
+    llm_failed: bool,
+    loop_ctx: Any,
+    state: Any,
+    session_log: Any,
+    context: Any,
+    turns: Any,
+    llm_calls: int,
+    usage_calls: int,
+    finalizer: Any,
+    hooks: list[Any],
+    build_final_trace: bool,
+    perf_t0: float,
+    t0: float,
+    stream: Any,
+    has_streaming_hook: bool,
+    config: LoopConfig,
+    task: Any,
+    llm: Any,
+    active_conv: Any,
+    save_turns_checkpoint: Callable[[], Generator[Any, Any, None]],
+    LECls: Any,
+    LoopEndEventCls: Any,
+) -> Generator[Any, Any, dict[str, Any] | None]:
+    """Run post-loop lifecycle updates, on_loop_end hooks, and trace assembly."""
+    from looplet.assistant_turns import _AdmissionDenied  # noqa: PLC0415
+    from looplet.loop import (  # noqa: PLC0415
+        _record_run_stats,
+        _set_run_lifecycle,
+        _trace_steps,
+    )
+    from looplet.types import RunPhase, RunStatus  # noqa: PLC0415
+
+    final_status = (
+        RunStatus.COMPLETED
+        if stop_reason == "done"
+        else RunStatus.CANCELLED
+        if stop_reason in {"cancelled", "deadline_exceeded"}
+        else RunStatus.FAILED
+        if llm_failed or stop_reason in {"error", "llm_error"}
+        else RunStatus.STOPPED
+    )
+    _set_run_lifecycle(
+        loop_ctx,
+        status=final_status,
+        phase=RunPhase.TERMINAL,
+        termination_reason=stop_reason,
+    )
+    try:
+        state._stop_reason = stop_reason
+    except AttributeError:
+        pass
+
+    if turns is not None:
+        llm_calls = turns.data["model_calls"]
+        yield from save_turns_checkpoint()
+    _record_run_stats(state, llm_calls=llm_calls, usage_calls=usage_calls)
+
+    finalizer.mark_stop_emitted()
+    yield from _emit_event_gen(
+        hooks,
+        LECls.STOP,
+        state=state,
+        session_log=session_log,
+        context=context,
+        termination_reason=stop_reason,
+    )
+
+    for end_hook in finalizer._take_hooks():
+        try:
+            extra_c = yield _CallHook(end_hook, "on_loop_end", finalizer._args)
+            if isinstance(extra_c, int):
+                llm_calls += extra_c
+        except _AdmissionDenied as exc:
+            state.metadata.setdefault("post_run_model_denials", []).append(exc.termination_reason)
+
+    if turns is not None:
+        llm_calls = turns.call_total(llm_calls)
+        yield from save_turns_checkpoint()
+    _record_run_stats(state, llm_calls=llm_calls, usage_calls=usage_calls)
+
+    if not build_final_trace:
+        _record_run_stats(
+            state,
+            llm_calls=llm_calls,
+            usage_calls=usage_calls,
+            duration_ms=(time.perf_counter() - perf_t0) * 1000,
+        )
+        if stream is not None and LoopEndEventCls is not None and not has_streaming_hook:
+            stream.emit(
+                LoopEndEventCls(
+                    total_steps=state.step_count,
+                    total_llm_calls=llm_calls,
+                    reason=stop_reason,
+                )
+            )
+        return None
+
+    if (
+        turns is None
+        and stream is not None
+        and LoopEndEventCls is not None
+        and not has_streaming_hook
+    ):
+        stream.emit(
+            LoopEndEventCls(
+                total_steps=state.step_count,
+                total_llm_calls=llm_calls,
+                reason=stop_reason,
+            )
+        )
+
+    elapsed = (time.time() - t0) * 1000
+    _record_run_stats(state, llm_calls=llm_calls, usage_calls=usage_calls, duration_ms=elapsed)
+    build_trace_fn = config.resolve_callable("build_trace")
+    if build_trace_fn is not None:
+        try:
+            bt_params = inspect.signature(build_trace_fn).parameters
+            bt_takes_context = "context" in bt_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in bt_params.values()
+            )
+        except (TypeError, ValueError):
+            bt_takes_context = False
+        bt_kwargs: dict[str, Any] = dict(
+            task=task,
+            state=state,
+            session_log=session_log,
+            done=stop_reason == "done",
+            llm=turns.wrap(llm) if turns is not None else llm,
+            llm_calls=llm_calls,
+            elapsed_ms=elapsed,
+        )
+        if bt_takes_context:
+            bt_kwargs["context"] = context
+        try:
+            trace = build_trace_fn(**bt_kwargs)
+        except _AdmissionDenied as exc:
+            getattr(state, "metadata", {}).setdefault("post_run_model_denials", []).append(
+                exc.termination_reason
+            )
+            trace = {
+                "task": task,
+                "steps": [step.to_dict() for step in _trace_steps(state)],
+                "steps_total": len(state.steps),
+                "trace_dir": getattr(state, "metadata", {}).get("trace_dir"),
+                "llm_calls": turns.data["model_calls"] if turns is not None else llm_calls,
+                "total_time_ms": elapsed,
+                "conversation": active_conv,
+            }
+    else:
+        trace = {
+            "task": task,
+            "steps": [s.to_dict() for s in _trace_steps(state)],
+            "steps_total": len(state.steps),
+            "trace_dir": getattr(state, "metadata", {}).get("trace_dir"),
+            "llm_calls": llm_calls,
+            "total_time_ms": elapsed,
+            "conversation": active_conv,
+        }
+    if turns is not None:
+        llm_calls = turns.call_total(llm_calls)
+        _record_run_stats(
+            state,
+            llm_calls=llm_calls,
+            usage_calls=usage_calls,
+            duration_ms=(time.time() - t0) * 1000,
+        )
+        yield from save_turns_checkpoint()
+        if stream is not None and LoopEndEventCls is not None and not has_streaming_hook:
+            stream.emit(
+                LoopEndEventCls(
+                    total_steps=state.step_count, total_llm_calls=llm_calls, reason=stop_reason
+                )
+            )
+    return trace
+
+
 def run_turn_machine(
     *,
     llm: Any,
@@ -881,7 +1488,7 @@ def run_turn_machine(
     active_stream_box: list[Any] | None = None,
 ) -> Generator[Any, Any, Any]:
     """Unified Sans-I/O turn machine shared by ``composable_loop`` and ``async_composable_loop``."""
-    from looplet.assistant_turns import _AdmissionDenied, _AssistantTurns
+    from looplet.assistant_turns import _AssistantTurns
     from looplet.checkpoint import (
         _capture_checkpoint,
         _pending_dispatch_checkpoint,
@@ -892,11 +1499,10 @@ def run_turn_machine(
     from looplet.conversation import Conversation
     from looplet.events import LifecycleEvent as _LE
     from looplet.history import HistoryRecorder
-    from looplet.hook_decision import HookDecision, normalize_hook_return
+    from looplet.hook_decision import normalize_hook_return
     from looplet.loop import (
         LoopContext,
         _accumulate_step_usage,
-        _completion_gate_warning,
         _count_usage_calls,
         _deadline_expired,
         _default_build_briefing,
@@ -904,29 +1510,21 @@ def run_turn_machine(
         _default_extract_step_metadata,
         _failed_model_step,
         _get_persist_threshold,
-        _normalize_done_rejection,
         _policy_checkpoint_metadata,
         _prepare_tool_turn,
         _record_run_stats,
-        _rejected_terminal_step,
         _set_run_lifecycle,
         _step_metadata,
-        _terminal_step_metadata,
-        _trace_steps,
     )
     from looplet.native_tools import NativeToolPolicy
-    from looplet.parse import parse_multi_tool_calls, to_text
-    from looplet.recovery import FailureScenario
     from looplet.result_projection import project_tool_result
     from looplet.scaffolding import (
-        PARSE_RECOVERY_MAX,
         ContextOverflowError,
         LLMResult,
-        build_parse_recovery_prompt,
     )
     from looplet.streaming import StreamingHook
     from looplet.tools import _summarize_args_dict
-    from looplet.types import RunPhase, RunStatus, Step, ToolCall, ToolResult
+    from looplet.types import RunPhase, RunStatus, Step, ToolCall
 
     assert tools is not None
     assert state is not None
@@ -1829,122 +2427,38 @@ def run_turn_machine(
 
         if not tool_calls:
             consecutive_parse_failures += 1
-            if config.recovery_registry is not None:
-                rec_action = config.recovery_registry.attempt_recovery(
-                    FailureScenario.PARSE_ERROR,
-                    {"step": step_num, "raw_response": raw_response},
-                )
-                if rec_action is not None and rec_action.action_type == "abort":
-                    logger.warning("Recovery registry aborted parse recovery at step %d", step_num)
-                    tc = ToolCall(
-                        tool="__parse_error__", reasoning=(to_text(raw_response) or "")[:200]
-                    )
-                    tr = ToolResult(
-                        tool="__parse_error__",
-                        args_summary="",
-                        data=None,
-                        error=f"Parse error - recovery aborted: {rec_action.message}",
-                    )
-                    step = Step(number=step_num, tool_call=tc, tool_result=tr)
-                    yield _AppendStep(state, step)
-                    history.record_step(
-                        step, theory="", entities=[], findings=[], highlights=[], recall_key=""
-                    )
-                    yield from _notify_post_step_gen(hooks, state, session_log, step_num)
-                    yield from _save_step_checkpoint(step_num)
-                    yield _YieldStep(step)
-                    reason = yield from _post_step_stop_reason_gen(
-                        hooks,
-                        state=state,
-                        session_log=session_log,
-                        context=context,
-                        step_num=step_num,
-                        new_entities=0,
-                        requested_reason=stop_reason if hook_requested_stop else None,
-                    )
-                    if reason is not None:
-                        stop_reason = reason
-                        done = True
-                        break
-                    continue
-                if rec_action is not None and rec_action.message:
-                    post_dispatch_parts.append(rec_action.message)
-
-            if (
-                not hook_requested_stop
-                and consecutive_parse_failures <= PARSE_RECOVERY_MAX
-                and (not native_policy.enabled or native_policy.demoted)
-            ):
-                logger.warning(
-                    "Parse failure %d/%d at step %d - attempting recovery",
-                    consecutive_parse_failures,
-                    PARSE_RECOVERY_MAX,
-                    step_num,
-                )
-                recovery_prompt = build_parse_recovery_prompt(prompt, to_text(raw_response) or "")
-                recovery_result = yield _CallLLM(
-                    effective_llm,
-                    recovery_prompt,
-                    {
-                        "max_tokens": config.max_tokens,
-                        "system_prompt": config.system_prompt,
-                        "temperature": config.recovery_temperature,
-                        "cancel_token": config.cancel_token,
-                        "generate_kwargs": config.generate_kwargs or None,
-                    },
-                )
-                llm_calls += 1
-                usage_calls += _count_usage_calls(recovery_result)
-                if turns is None:
-                    _accumulate_step_usage(
-                        state,
-                        recovery_result.usage
-                        or (
-                            getattr(effective_llm, "last_usage", None)
-                            if recovery_result.ok
-                            else None
-                        ),
-                    )
-                _record_run_stats(state, llm_calls=llm_calls, usage_calls=usage_calls)
-                if recovery_result.ok:
-                    tool_calls = parse_multi_tool_calls(recovery_result.text)
-
-            if not tool_calls:
-                yield from _drain_unused_stream_executor()
-                logger.warning("Unparseable LLM response at step %d after recovery", step_num)
-                tc = ToolCall(tool="__parse_error__", reasoning=(to_text(raw_response) or "")[:200])
-                tr = ToolResult(
-                    tool="__parse_error__",
-                    args_summary="",
-                    data=None,
-                    error=(
-                        "Native tool protocol error: expected structured tool_use block; "
-                        f"received {(to_text(raw_response) or '')[:200]}"
-                        if native_policy.enabled and not native_policy.demoted
-                        else f"Could not parse JSON: {(to_text(raw_response) or '')[:200]}"
-                    ),
-                )
-                step = Step(number=step_num, tool_call=tc, tool_result=tr)
-                yield _AppendStep(state, step)
-                history.record_step(
-                    step, theory="", entities=[], findings=[], highlights=[], recall_key=""
-                )
-                yield from _notify_post_step_gen(hooks, state, session_log, step_num)
-                yield from _save_step_checkpoint(step_num)
-                yield _YieldStep(step)
-                reason = yield from _post_step_stop_reason_gen(
-                    hooks,
-                    state=state,
-                    session_log=session_log,
-                    context=context,
-                    step_num=step_num,
-                    new_entities=0,
-                    requested_reason=stop_reason if hook_requested_stop else None,
-                )
-                if reason is not None:
-                    stop_reason = reason
-                    done = True
-                    break
+            (
+                stop_reason,
+                done,
+                should_continue,
+                llm_calls,
+                usage_calls,
+                tool_calls,
+            ) = yield from _handle_parse_failure_gen(
+                step_num=step_num,
+                raw_response=raw_response,
+                prompt=prompt,
+                effective_llm=effective_llm,
+                config=config,
+                state=state,
+                history=history,
+                hooks=hooks,
+                session_log=session_log,
+                context=context,
+                turns=turns,
+                native_policy=native_policy,
+                consecutive_parse_failures=consecutive_parse_failures,
+                hook_requested_stop=hook_requested_stop,
+                stop_reason=stop_reason,
+                llm_calls=llm_calls,
+                usage_calls=usage_calls,
+                post_dispatch_parts=post_dispatch_parts,
+                save_step_checkpoint=_save_step_checkpoint,
+                drain_unused_stream_executor=_drain_unused_stream_executor,
+            )
+            if done:
+                break
+            if should_continue:
                 continue
         else:
             consecutive_parse_failures = 0
@@ -2259,213 +2773,46 @@ def run_turn_machine(
 
         # Handle done() if present
         if done_idx is not None:
-            _set_run_lifecycle(loop_ctx, phase=RunPhase.FINALIZING)
-            tool_call = tool_calls[done_idx]
-            cur_step = step_num + done_idx
-
-            gate_warning: str | None = None
-            for hook in hooks:
-                if hasattr(hook, "check_done"):
-                    try:
-                        w = yield _CallHook(
-                            hook,
-                            "check_done",
-                            (state, session_log, context, cur_step),
-                            optional_kwargs={"tool_call": tool_call},
-                        )
-                        cd_decision = normalize_hook_return(w, slot="check_done")
-                    except Exception:  # noqa: BLE001
-                        logger.exception(
-                            "check_done hook %s raised; rejecting done()",
-                            type(hook).__name__,
-                        )
-                        cd_decision = HookDecision(
-                            block=(
-                                f"Quality gate {type(hook).__name__} failed; "
-                                "the final answer was not accepted."
-                            ),
-                            metadata={"hook_error": True},
-                        )
-                    if cd_decision is not None:
-                        yield from _emit_hook_decision_gen(
-                            hooks,
-                            decision=cd_decision,
-                            hook_slot="check_done",
-                            hook_name=type(hook).__name__,
-                            step_num=cur_step,
-                            state=state,
-                            session_log=session_log,
-                            context=context,
-                        )
-                    if cd_decision is not None and cd_decision.is_block():
-                        gate_warning = cd_decision.block or "blocked by hook"
-                        break
-
-            gate_warning = _completion_gate_warning(config, tool_call, gate_warning)
-            done_metadata = _terminal_step_metadata(tool_call, tool_calls[done_idx + 1 :])
-
-            if stream is not None and _ToolDispatchEvent is not None:
-                stream.emit(
-                    _ToolDispatchEvent(
-                        step_num=cur_step,
-                        tool_name=tool_call.tool,
-                        args_summary=_summarize_args_dict(tool_call.args),
-                        metadata=done_metadata.get("turn", {}),
-                    )
-                )
-
-            if gate_warning is not None:
-                logger.info("Quality gate rejected done() at step %d", step_num)
-                quality_gate_message = gate_warning
-                step = _rejected_terminal_step(tool_call, cur_step, gate_warning, done_metadata)
-                tool_result = step.tool_result
-                yield _AppendStep(state, step)
-                if stream is not None and _ToolResultEvent is not None:
-                    stream.emit(
-                        _ToolResultEvent(
-                            step_num=cur_step,
-                            tool_name=tool_result.tool,
-                            duration_ms=tool_result.duration_ms,
-                            has_error=tool_result.error is not None,
-                            metadata=done_metadata.get("turn", {}),
-                        )
-                    )
-                if stream is not None and _StepEndEvent is not None:
-                    stream.emit(
-                        _StepEndEvent(
-                            step_num=cur_step,
-                            classification="rejected",
-                            new_entities_count=0,
-                            metadata=done_metadata.get("turn", {}),
-                        )
-                    )
-                history.record_step(
-                    step,
-                    theory="",
-                    entities=[],
-                    findings=[],
-                    highlights=[],
-                    recall_key=tool_result.result_key or "",
-                )
-                yield from _notify_post_step_gen(hooks, state, session_log, cur_step)
-                yield from _save_step_checkpoint(cur_step)
-                yield _YieldStep(step)
-            else:
-                done_ctx = make_tool_ctx(tool_call, cur_step, effective_llm)
-                if (
-                    checkpoint_store is not None
-                    and tool_call.metadata.get("completion_source") != "assistant_message"
-                ):
-                    done_pending_cp = _pending_dispatch_checkpoint(
-                        **build_pending_dispatch_kwargs(
-                            loop_ctx,
-                            calls=[tool_call],
-                            dispatching=[tool_call],
-                            step_number=cur_step,
-                            task=task,
-                            checkpoint_state=checkpoint_state,
-                            ckpt_store=checkpoint_store,
-                            policy_checkpoint_metadata=_policy_checkpoint_metadata,
-                            include_tool_results=False,
-                        )
-                    )
-                    cs_done = cur_step
-                    yield _SaveCheckpoint(
-                        lambda dpcp=done_pending_cp, csd=cs_done: checkpoint_store.save(
-                            replace(dpcp, tool_results_store=loop_ctx.tools.checkpoint_results()),
-                            key=f"step_{csd}_pending",
-                        )
-                    )
-                if tool_call.metadata.get("completion_source") == "assistant_message":
-                    tool_result = ToolResult(
-                        tool=tool_call.tool,
-                        args_summary="assistant message",
-                        data=dict(tool_call.args),
-                    )
-                else:
-                    tool_result = yield _DispatchSingleTool(tools, tool_call, done_ctx)
-                _normalize_done_rejection(tool_result)
-
-                pd_done = yield from _run_post_dispatch_hooks_gen(
-                    tool_call,
-                    tool_result,
-                    hooks,
-                    state,
-                    session_log,
-                    context,
-                    cur_step,
-                    emit_lifecycle=False,
-                )
-                tool_result = pd_done.tool_result
-                rejection_reason = _normalize_done_rejection(tool_result)
-                rejected_done = rejection_reason is not None
-                done_metadata["terminal_accepted"] = not rejected_done
-                if rejection_reason is not None:
-                    quality_gate_message = rejection_reason
-                    if not build_final_trace:
-                        post_dispatch_parts.append(rejection_reason)
-
-                step = Step(
-                    number=cur_step,
-                    tool_call=tool_call,
-                    tool_result=tool_result,
-                    metadata=done_metadata,
-                )
-                yield _AppendStep(state, step)
-                if stream is not None and _ToolResultEvent is not None:
-                    stream.emit(
-                        _ToolResultEvent(
-                            step_num=cur_step,
-                            tool_name=tool_result.tool,
-                            duration_ms=tool_result.duration_ms,
-                            has_error=tool_result.error is not None,
-                            metadata=done_metadata.get("turn", {}),
-                        )
-                    )
-                if stream is not None and _StepEndEvent is not None:
-                    stream.emit(
-                        _StepEndEvent(
-                            step_num=cur_step,
-                            classification="rejected" if rejected_done else "done",
-                            new_entities_count=0,
-                            metadata=done_metadata.get("turn", {}),
-                        )
-                    )
-                history.record_step(
-                    step,
-                    theory=tool_call.args.get("__theory__", ""),
-                    entities=[],
-                    findings=[],
-                    highlights=[],
-                    recall_key=tool_result.result_key or "",
-                )
-                if rejected_done:
-                    yield from _notify_post_step_gen(hooks, state, session_log, cur_step)
-                    yield from _save_step_checkpoint(cur_step)
-                    yield _YieldStep(step)
-                    continue
-                _set_run_lifecycle(
-                    loop_ctx,
-                    status=RunStatus.COMPLETED,
-                    phase=RunPhase.TERMINAL,
-                    termination_reason="done",
-                    terminal_tool=tool_call.tool,
-                )
-                yield from _notify_post_step_gen(hooks, state, session_log, cur_step)
-                yield from _save_step_checkpoint(cur_step, status="done")
+            (
+                done_accepted,
+                done_reason,
+                qg_msg,
+                should_continue,
+            ) = yield from _handle_done_sentinel_gen(
+                done_idx=done_idx,
+                tool_calls=tool_calls,
+                step_num=step_num,
+                hooks=hooks,
+                state=state,
+                session_log=session_log,
+                context=context,
+                config=config,
+                tools=tools,
+                effective_llm=effective_llm,
+                loop_ctx=loop_ctx,
+                task=task,
+                checkpoint_store=checkpoint_store,
+                checkpoint_state=checkpoint_state,
+                policy_checkpoint_metadata=_policy_checkpoint_metadata,
+                build_pending_dispatch_kwargs=build_pending_dispatch_kwargs,
+                make_tool_ctx=make_tool_ctx,
+                stream=stream,
+                history=history,
+                build_final_trace=build_final_trace,
+                post_dispatch_parts=post_dispatch_parts,
+                save_step_checkpoint=_save_step_checkpoint,
+                ToolDispatchEventCls=_ToolDispatchEvent,
+                ToolResultEventCls=_ToolResultEvent,
+                StepEndEventCls=_StepEndEvent,
+                LECls=_LE,
+            )
+            if qg_msg is not None:
+                quality_gate_message = qg_msg
+            if done_accepted:
                 done = True
-                stop_reason = "done"
-                yield from _emit_event_gen(
-                    hooks,
-                    _LE.DONE_ACCEPTED,
-                    step_num=cur_step,
-                    state=state,
-                    session_log=session_log,
-                    context=context,
-                    tool_call=tool_call,
-                    tool_result=tool_result,
-                )
-                yield _YieldStep(step)
+                stop_reason = done_reason
+            if should_continue:
+                continue
 
         if done:
             continue
@@ -2485,148 +2832,33 @@ def run_turn_machine(
             break
 
     # ── Post-loop finalization ───────────────────────────────
-    final_status = (
-        RunStatus.COMPLETED
-        if stop_reason == "done"
-        else RunStatus.CANCELLED
-        if stop_reason in {"cancelled", "deadline_exceeded"}
-        else RunStatus.FAILED
-        if llm_failed or stop_reason in {"error", "llm_error"}
-        else RunStatus.STOPPED
-    )
-    _set_run_lifecycle(
-        loop_ctx,
-        status=final_status,
-        phase=RunPhase.TERMINAL,
-        termination_reason=stop_reason,
-    )
-    try:
-        state._stop_reason = stop_reason
-    except AttributeError:
-        pass
-
-    if turns is not None:
-        llm_calls = turns.data["model_calls"]
-        yield from _save_turns_checkpoint()
-    _record_run_stats(state, llm_calls=llm_calls, usage_calls=usage_calls)
-
-    finalizer.mark_stop_emitted()
-    yield from _emit_event_gen(
-        hooks,
-        _LE.STOP,
-        state=state,
-        session_log=session_log,
-        context=context,
-        termination_reason=stop_reason,
-    )
-
-    for end_hook in finalizer._take_hooks():
-        try:
-            extra_c = yield _CallHook(end_hook, "on_loop_end", finalizer._args)
-            if isinstance(extra_c, int):
-                llm_calls += extra_c
-        except _AdmissionDenied as exc:
-            state.metadata.setdefault("post_run_model_denials", []).append(exc.termination_reason)
-
-    if turns is not None:
-        llm_calls = turns.call_total(llm_calls)
-        yield from _save_turns_checkpoint()
-    _record_run_stats(state, llm_calls=llm_calls, usage_calls=usage_calls)
-
-    if not build_final_trace:
-        _record_run_stats(
-            state,
-            llm_calls=llm_calls,
-            usage_calls=usage_calls,
-            duration_ms=(time.perf_counter() - perf_t0) * 1000,
-        )
-        if stream is not None and _LoopEndEvent is not None and not has_streaming_hook:
-            stream.emit(
-                _LoopEndEvent(
-                    total_steps=state.step_count,
-                    total_llm_calls=llm_calls,
-                    reason=stop_reason,
-                )
-            )
-        return None
-
-    if (
-        turns is None
-        and stream is not None
-        and _LoopEndEvent is not None
-        and not has_streaming_hook
-    ):
-        stream.emit(
-            _LoopEndEvent(
-                total_steps=state.step_count,
-                total_llm_calls=llm_calls,
-                reason=stop_reason,
-            )
-        )
-
-    elapsed = (time.time() - t0) * 1000
-    _record_run_stats(state, llm_calls=llm_calls, usage_calls=usage_calls, duration_ms=elapsed)
-    build_trace_fn = config.resolve_callable("build_trace")
-    if build_trace_fn is not None:
-        try:
-            bt_params = inspect.signature(build_trace_fn).parameters
-            bt_takes_context = "context" in bt_params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in bt_params.values()
-            )
-        except (TypeError, ValueError):
-            bt_takes_context = False
-        bt_kwargs: dict[str, Any] = dict(
-            task=task,
+    return (
+        yield from _finalize_turn_machine_gen(
+            stop_reason=stop_reason,
+            llm_failed=llm_failed,
+            loop_ctx=loop_ctx,
             state=state,
             session_log=session_log,
-            done=stop_reason == "done",
-            llm=turns.wrap(llm) if turns is not None else llm,
-            llm_calls=llm_calls,
-            elapsed_ms=elapsed,
-        )
-        if bt_takes_context:
-            bt_kwargs["context"] = context
-        try:
-            trace = build_trace_fn(**bt_kwargs)
-        except _AdmissionDenied as exc:
-            getattr(state, "metadata", {}).setdefault("post_run_model_denials", []).append(
-                exc.termination_reason
-            )
-            trace = {
-                "task": task,
-                "steps": [step.to_dict() for step in _trace_steps(state)],
-                "steps_total": len(state.steps),
-                "trace_dir": getattr(state, "metadata", {}).get("trace_dir"),
-                "llm_calls": turns.data["model_calls"] if turns is not None else llm_calls,
-                "total_time_ms": elapsed,
-                "conversation": active_conv,
-            }
-    else:
-        trace = {
-            "task": task,
-            "steps": [s.to_dict() for s in _trace_steps(state)],
-            "steps_total": len(state.steps),
-            "trace_dir": getattr(state, "metadata", {}).get("trace_dir"),
-            "llm_calls": llm_calls,
-            "total_time_ms": elapsed,
-            "conversation": active_conv,
-        }
-    if turns is not None:
-        llm_calls = turns.call_total(llm_calls)
-        _record_run_stats(
-            state,
+            context=context,
+            turns=turns,
             llm_calls=llm_calls,
             usage_calls=usage_calls,
-            duration_ms=(time.time() - t0) * 1000,
+            finalizer=finalizer,
+            hooks=hooks,
+            build_final_trace=build_final_trace,
+            perf_t0=perf_t0,
+            t0=t0,
+            stream=stream,
+            has_streaming_hook=has_streaming_hook,
+            config=config,
+            task=task,
+            llm=llm,
+            active_conv=active_conv,
+            save_turns_checkpoint=_save_turns_checkpoint,
+            LECls=_LE,
+            LoopEndEventCls=_LoopEndEvent,
         )
-        yield from _save_turns_checkpoint()
-        if stream is not None and _LoopEndEvent is not None and not has_streaming_hook:
-            stream.emit(
-                _LoopEndEvent(
-                    total_steps=state.step_count, total_llm_calls=llm_calls, reason=stop_reason
-                )
-            )
-    return trace
+    )
 
 
 # ── Sync & Async Effect Interpreters ─────────────────────────────

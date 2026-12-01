@@ -27,8 +27,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
+    from looplet.loop import LoopConfig
     from looplet.memory import PersistentMemorySource
     from looplet.presets import AgentPreset
+    from looplet.tools import BaseToolRegistry
 
 from looplet.cartridge._imports import (
     _cartridge_import_scope,
@@ -982,6 +984,449 @@ def _check_v2_briefing_recovery_declared(
         )
 
 
+def _load_tools_phase(
+    root: Path,
+    *,
+    strict: bool,
+    is_v2: bool,
+    render_runtime: dict[str, Any],
+    overlay_tool_entries: frozenset[str],
+    protected_tools: frozenset[str],
+    resources: dict[str, Any],
+    config: LoopConfig,
+    config_sources: dict[str, str],
+) -> tuple[BaseToolRegistry, dict[str, Any]]:
+    """Load single-file and multi-file tools, argument schemas, and output schemas."""
+    from looplet.tools import ToolSpec  # noqa: PLC0415
+    from looplet.validation import ValidatingToolRegistry  # noqa: PLC0415
+
+    registry: BaseToolRegistry = ValidatingToolRegistry()
+    argument_schemas: dict[str, Any] = {}
+    tools_dir = root / CartridgeLayout.TOOLS_DIR
+    if not tools_dir.is_dir():
+        return registry, argument_schemas
+
+    single_file_stems = {
+        p.stem
+        for p in tools_dir.iterdir()
+        if p.is_file() and p.suffix == ".py" and not p.name.startswith("_")
+    }
+    multi_file_names = {p.name for p in tools_dir.iterdir() if p.is_dir()}
+    collisions = sorted(single_file_stems & multi_file_names)
+    if collisions:
+        msg = (
+            f"tool name collision in {tools_dir}: both single-file "
+            f"(tools/<name>.py) and multi-file (tools/<name>/) forms "
+            f"present for {collisions}. Pick one form per tool. If "
+            f"the directory is an empty leftover from setup, ``rmdir`` "
+            f"the empty tools/<name>/ directory."
+        )
+        if strict:
+            raise CartridgeSerializationError(msg)
+        logger.warning("%s; preferring single-file form", msg)
+        multi_file_names -= set(collisions)
+
+    for tool_file in sorted(
+        p
+        for p in tools_dir.iterdir()
+        if p.is_file() and p.suffix == ".py" and not p.name.startswith("_")
+    ):
+        spec = _load_single_file_tool(tool_file, strict=strict, is_v2=is_v2)
+        if spec is not None:
+            is_overlay_tool = (
+                tool_file.stem in overlay_tool_entries or spec.name in overlay_tool_entries
+            )
+            if is_overlay_tool and spec.name in protected_tools:
+                raise CartridgeSerializationError(
+                    f"overlay tool {tool_file.name!r} cannot override protected tool {spec.name!r}"
+                )
+            spec = _dc_replace(spec, origin="overlay" if is_overlay_tool else "cartridge")
+            registry.register(spec)
+
+    for tool_dir in sorted(
+        p for p in tools_dir.iterdir() if p.is_dir() and p.name in multi_file_names
+    ):
+        spec_path = tool_dir / "tool.yaml"
+        execute_path = tool_dir / "execute.py"
+        if not spec_path.is_file() or not execute_path.is_file():
+            msg = (
+                f"malformed tool dir {tool_dir} (missing tool.yaml or execute.py). "
+                f"If this directory is an empty leftover, ``rmdir`` it; "
+                f"if you meant a single-file tool, place the body at "
+                f"``{tool_dir.with_suffix('.py')}`` instead."
+            )
+            if strict:
+                raise CartridgeSerializationError(msg)
+            logger.warning("skipping %s", msg)
+            continue
+        yaml_payload = (
+            _load_yaml(
+                _apply_runtime_substitutions(spec_path.read_text(encoding="utf-8"), render_runtime),
+                source_path=spec_path,
+            )
+            or {}
+        )
+        declared_tool_name = str(yaml_payload.get("name", tool_dir.name))
+        is_overlay_multi = (
+            tool_dir.name in overlay_tool_entries or declared_tool_name in overlay_tool_entries
+        )
+        if is_overlay_multi and declared_tool_name in protected_tools:
+            raise CartridgeSerializationError(
+                f"overlay tool {tool_dir.name!r} cannot override protected tool {declared_tool_name!r}"
+            )
+        argument_schema = None
+        if "argument_validation" in yaml_payload:
+            from looplet.validation import _schema_from_payload
+
+            try:
+                argument_schema = _schema_from_payload(yaml_payload["argument_validation"])
+            except (TypeError, ValueError) as exc:
+                raise CartridgeSerializationError(
+                    f"invalid argument_validation in {spec_path}: {exc}"
+                ) from exc
+        module = _import_module_from_path(execute_path, f"_chw_tool_{tool_dir.name}")
+        execute_fn = getattr(module, "execute", None)
+        if execute_fn is None:
+            execute_fn = getattr(module, str(yaml_payload.get("name", "")), None)
+        if not callable(execute_fn):
+            msg = (
+                f"tool {tool_dir.name!r} has no callable execute "
+                f"(looked for `execute` and `{yaml_payload.get('name', '')}` in {execute_path})"
+            )
+            if strict:
+                raise CartridgeSerializationError(msg)
+            logger.warning("%s; skipping", msg)
+            continue
+        raw_parameters = yaml_payload.get("parameters", {}) or {}
+        if not isinstance(raw_parameters, dict):
+            msg = (
+                f"tool {yaml_payload.get('name', tool_dir.name)!r} (in "
+                f"{tool_dir.name!r}): tool.yaml ``parameters:`` must be a "
+                f'mapping ("name: {{type: ...}}" entries), got '
+                f"{type(raw_parameters).__name__}. Source: {spec_path}."
+            )
+            if strict:
+                raise CartridgeSerializationError(msg)
+            logger.warning("%s; skipping tool", msg)
+            continue
+        if is_v2 and yaml_payload.get("tags"):
+            raise CartridgeSerializationError(
+                f"tool {yaml_payload.get('name', tool_dir.name)!r} "
+                f"(in {spec_path}) declares ``tags: {yaml_payload['tags']!r}`` "
+                f"but cartridge spec v2 removes the per-tool ``tags:`` "
+                f"slot. Move the categorisation into the consuming hook's "
+                f"config.yaml (e.g. ``kwargs.enrichment_tools: [...]``); "
+                f"the hook owns the policy, the tool stays decoupled. "
+                f'See docs/cartridge.md "Principled exclusions".'
+            )
+        description_md = tool_dir / "description.md"
+        if description_md.is_file():
+            description_text = description_md.read_text(encoding="utf-8").rstrip()
+        else:
+            description_text = str(yaml_payload.get("description", ""))
+        spec = ToolSpec(
+            name=str(yaml_payload.get("name", tool_dir.name)),
+            description=description_text,
+            parameters=dict(raw_parameters),
+            execute=execute_fn,
+            concurrent_safe=bool(yaml_payload.get("concurrent_safe", False)),
+            free=bool(yaml_payload.get("free", False)),
+            timeout_s=yaml_payload.get("timeout_s"),
+            result_is_view=bool(yaml_payload.get("result_is_view", False)),
+            idempotency=str(yaml_payload.get("idempotency", "unknown")),
+            retryable=bool(yaml_payload.get("retryable", False)),
+            requires=list(yaml_payload.get("requires", []) or []),
+            capabilities=list(yaml_payload.get("capabilities", []) or []),
+            tags=list(yaml_payload.get("tags", []) or []),
+            render=dict(yaml_payload.get("render", {}) or {}),
+            origin=(
+                "overlay"
+                if tool_dir.name in overlay_tool_entries
+                or str(yaml_payload.get("name", tool_dir.name)) in overlay_tool_entries
+                else "cartridge"
+            ),
+        )
+        if spec.origin == "overlay" and spec.name in protected_tools:
+            raise CartridgeSerializationError(
+                f"overlay tool {tool_dir.name!r} cannot override protected tool {spec.name!r}"
+            )
+        if spec.name != tool_dir.name:
+            msg = (
+                f"tool name mismatch: directory is {tool_dir.name!r} but "
+                f"tool.yaml declares name: {spec.name!r}. The registered "
+                f"tool name will be {spec.name!r} (yaml wins). Rename "
+                f"the directory or fix the yaml so they match."
+            )
+            if strict:
+                raise CartridgeSerializationError(msg)
+            logger.warning("%s", msg)
+        if spec.requires:
+            missing = [r for r in spec.requires if r not in resources]
+            if missing:
+                available = sorted(resources)
+                msg = (
+                    f"tool {spec.name!r} (in {tool_dir.name!r}) declares "
+                    f"requires: {missing} but no such resource is defined. "
+                    f"Available resources: {available}. "
+                    f"Add a ``resources/<name>.py`` builder or fix the "
+                    f"``requires:`` list in ``tool.yaml``."
+                )
+                if strict:
+                    raise CartridgeSerializationError(msg)
+                logger.warning("%s; tool will receive None for missing resources", msg)
+        contract_errors = spec.contract_errors()
+        if contract_errors:
+            msg = (
+                f"tool {spec.name!r} (in {spec_path}) has parameters/schema "
+                f"contract errors; dispatch may return VALIDATION: " + "; ".join(contract_errors)
+            )
+            if strict:
+                raise CartridgeSerializationError(msg)
+            logger.warning("%s", msg)
+        registry.register(spec)
+        if argument_schema is not None:
+            argument_schemas[spec.name] = argument_schema
+
+        if isinstance(yaml_payload.get("output_schema"), dict):
+            from looplet.cartridge.spec_slots import compile_output_schema  # noqa: PLC0415
+
+            _is_primary = spec.name == config.done_tool and config.output_schema is None
+            _is_secondary = spec.name in (config.done_tools or [])
+            if _is_primary or _is_secondary:
+                try:
+                    compiled = compile_output_schema(dict(yaml_payload["output_schema"]))
+                except (ValueError, TypeError) as exc:
+                    msg = f"invalid output_schema in {spec_path}: {exc}"
+                    if strict:
+                        raise CartridgeSerializationError(msg) from exc
+                    logger.warning("%s; ignoring output_schema", msg)
+                else:
+                    if _is_primary:
+                        config.output_schema = compiled
+                        config_sources["output_schema"] = str(spec_path.relative_to(root))
+                    if _is_secondary:
+                        config.done_tool_schemas[spec.name] = compiled
+                        config_sources["done_tool_schemas"] = str(spec_path.relative_to(root))
+
+    return registry, argument_schemas
+
+
+def _load_mcp_servers_phase(
+    mcp_servers_block: dict[str, Any],
+    registry: BaseToolRegistry,
+    mcp_adapters: list[Any],
+    *,
+    strict: bool,
+) -> None:
+    """Spawn configured MCP server subprocesses and register their tools."""
+    if not mcp_servers_block:
+        return
+    from looplet.mcp import MCPToolAdapter, _register_mcp_tools  # noqa: PLC0415
+
+    for _srv_name, _srv_cfg in mcp_servers_block.items():
+        if not isinstance(_srv_cfg, dict):
+            msg = (
+                f"mcp_servers.{_srv_name} must be a mapping with "
+                f"``command:`` (and optional ``env:``, ``timeout_s:``, "
+                f"``tools:``); got {type(_srv_cfg).__name__}"
+            )
+            if strict:
+                raise CartridgeSerializationError(msg)
+            logger.warning("%s; skipping", msg)
+            continue
+        _cmd = _srv_cfg.get("command")
+        if (
+            not _cmd
+            or not isinstance(_cmd, (str, list))
+            or (
+                isinstance(_cmd, list)
+                and any(not isinstance(part, str) or not part for part in _cmd)
+            )
+        ):
+            msg = (
+                f"mcp_servers.{_srv_name}: ``command:`` must be a string or nonempty argument list"
+            )
+            if strict:
+                raise CartridgeSerializationError(msg)
+            logger.warning("%s; skipping", msg)
+            continue
+        _allow = _srv_cfg.get("tools")
+        if _allow is not None and not isinstance(_allow, list):
+            msg = f"mcp_servers.{_srv_name}.tools must be a list"
+            if strict:
+                raise CartridgeSerializationError(msg)
+            logger.warning("%s; skipping server", msg)
+            continue
+        _allow_set: set[str] | None = {str(t) for t in _allow} if isinstance(_allow, list) else None
+        _srv_env = _srv_cfg.get("env")
+        if _srv_env is not None and (
+            not isinstance(_srv_env, dict)
+            or any(not isinstance(k, str) or not isinstance(v, str) for k, v in _srv_env.items())
+        ):
+            msg = f"mcp_servers.{_srv_name}.env must be a string mapping"
+            if strict:
+                raise CartridgeSerializationError(msg)
+            logger.warning("%s; skipping server", msg)
+            continue
+        _srv_capabilities = _srv_cfg.get("capabilities")
+        if _srv_capabilities is not None and (
+            not isinstance(_srv_capabilities, list)
+            or any(not isinstance(capability, str) for capability in _srv_capabilities)
+        ):
+            msg = f"mcp_servers.{_srv_name}.capabilities must be a list of strings"
+            if strict:
+                raise CartridgeSerializationError(msg)
+            logger.warning("%s; skipping server", msg)
+            continue
+        try:
+            _adapter_kwargs: dict[str, Any] = {
+                "env": _srv_env,
+                "timeout": float(_srv_cfg.get("timeout_s", 30.0)),
+            }
+            if _srv_capabilities is not None:
+                _adapter_kwargs["capabilities"] = _srv_capabilities
+            for _option in (
+                "inherit_env",
+                "max_message_bytes",
+                "max_pending_messages",
+                "max_skipped_messages",
+            ):
+                if _option in _srv_cfg:
+                    _adapter_kwargs[_option] = _srv_cfg[_option]
+            _adapter = MCPToolAdapter(_cmd, **_adapter_kwargs)
+            try:
+                _register_mcp_tools(
+                    registry,
+                    [
+                        _dc_replace(_spec, origin=f"mcp:{_srv_name}")
+                        for _spec in _adapter.tools()
+                        if _allow_set is None or _spec.name in _allow_set
+                    ],
+                )
+            except BaseException:
+                _adapter.close()
+                raise
+            mcp_adapters.append(_adapter)
+        except Exception as exc:
+            msg = f"mcp_servers.{_srv_name}: failed to start MCP server ({_cmd!r}): {exc}"
+            if strict:
+                raise CartridgeSerializationError(msg) from exc
+            logger.warning("%s; skipping server", msg)
+
+
+def _load_hooks_phase(
+    root: Path,
+    *,
+    render_runtime: dict[str, Any],
+    resources: dict[str, Any],
+    runtime_dict: dict[str, Any],
+    is_v2: bool,
+    strict: bool,
+) -> list[Any]:
+    """Load, order, and instantiate cartridge hooks from hooks/."""
+    hooks: list[Any] = []
+    hooks_dir = root / CartridgeLayout.HOOKS_DIR
+    if not hooks_dir.is_dir():
+        return hooks
+
+    hook_entries: list[tuple[Any, Path]] = []
+    for hook_dir in (p for p in hooks_dir.iterdir() if p.is_dir()):
+        cfg_yaml = hook_dir / "config.yaml"
+        order_value: int | float = float("inf")
+        enabled = True
+        if cfg_yaml.is_file():
+            try:
+                raw = cfg_yaml.read_text(encoding="utf-8")
+                parsed = (
+                    _load_yaml(
+                        _apply_runtime_substitutions(raw, render_runtime),
+                        source_path=cfg_yaml,
+                    )
+                    or {}
+                )
+                if isinstance(parsed, dict):
+                    if "order" in parsed:
+                        order_value = int(parsed["order"])
+                    if "enabled" in parsed:
+                        enabled = bool(parsed["enabled"])
+            except (CartridgeSerializationError, ValueError, TypeError):
+                pass
+        if not enabled:
+            logger.info("skipping disabled hook %s", hook_dir.name)
+            continue
+        hook_entries.append(((order_value, hook_dir.name), hook_dir))
+    hook_entries.sort(key=lambda x: x[0])
+    for _key, hook_dir in hook_entries:
+        hook_py = hook_dir / "hook.py"
+        cfg_yaml = hook_dir / "config.yaml"
+        hook_cfg = (
+            _load_yaml(
+                _apply_runtime_substitutions(cfg_yaml.read_text(encoding="utf-8"), render_runtime),
+                source_path=cfg_yaml,
+            )
+            if cfg_yaml.is_file()
+            else {}
+        ) or {}
+        if str(hook_cfg.get("kind") or "").lower() == "lep":
+            lep_hook = _build_lep_hook(hook_dir, hook_cfg, strict=strict)
+            if lep_hook is not None:
+                hooks.append(lep_hook)
+            continue
+        if not hook_py.is_file():
+            msg = f"malformed hook dir {hook_dir} (missing hook.py)"
+            if strict:
+                raise CartridgeSerializationError(msg)
+            logger.warning("skipping %s", msg)
+            continue
+        module = _import_module_from_path(hook_py, f"_chw_hook_{hook_dir.name}")
+        class_name = str(hook_cfg.get("class_name") or "")
+        if not class_name:
+            classes = [
+                obj
+                for name, obj in inspect.getmembers(module, inspect.isclass)
+                if obj.__module__ == module.__name__
+            ]
+            if not classes:
+                msg = f"hook {hook_dir.name!r} has no class in {hook_py}"
+                if strict:
+                    raise CartridgeSerializationError(msg)
+                logger.warning("%s; skipping", msg)
+                continue
+            cls = classes[0]
+        else:
+            cls = getattr(module, class_name, None)
+            if cls is None:
+                msg = (
+                    f"hook {hook_dir.name!r} declares class_name={class_name!r} "
+                    f"but module has no such class"
+                )
+                if strict:
+                    raise CartridgeSerializationError(msg)
+                logger.warning("%s; skipping", msg)
+                continue
+        kwargs = dict(hook_cfg.get("kwargs", {}) or {})
+        kwargs = _resolve_refs(
+            kwargs,
+            resources,
+            runtime=runtime_dict,
+            source_path=str(cfg_yaml),
+            is_v2=is_v2,
+        )
+        try:
+            hooks.append(cls(**kwargs))
+        except TypeError as exc:
+            msg = (
+                f"hook {hook_dir.name!r} ({class_name or cls.__name__}) could not be "
+                f"instantiated with kwargs={kwargs} (in {cfg_yaml}): {exc}. "
+                f"Implement to_config(self) -> dict on the hook class so the "
+                f"workspace round-trip can capture its constructor kwargs."
+            )
+            if strict:
+                raise CartridgeSerializationError(msg) from exc
+            logger.warning("%s; skipping hook", msg)
+    return hooks
+
+
 def _workspace_to_preset_inner(
     root: Path,
     runtime_dict: dict[str, Any],
@@ -999,7 +1444,6 @@ def _workspace_to_preset_inner(
     """
     from looplet.loop import LoopConfig  # noqa: PLC0415
     from looplet.presets import AgentPreset  # noqa: PLC0415
-    from looplet.tools import BaseToolRegistry, ToolSpec  # noqa: PLC0415
     from looplet.types import DefaultState  # noqa: PLC0415
 
     render_runtime = dict(runtime_dict)
@@ -1365,274 +1809,17 @@ def _workspace_to_preset_inner(
     # Tools
     from looplet.validation import ValidatingToolRegistry  # noqa: PLC0415
 
-    registry: BaseToolRegistry = ValidatingToolRegistry()
-    argument_schemas: dict[str, Any] = {}
-    tools_dir = root / CartridgeLayout.TOOLS_DIR
-    if tools_dir.is_dir():
-        # ── Detect single-file ↔ multi-file collisions early ──
-        # ``tools/foo.py`` (single-file form) and ``tools/foo/`` (multi-
-        # file form) refer to the same tool name. Both forms loading
-        # the same name produces a confusing dispatch race; an empty
-        # ``tools/foo/`` next to ``tools/foo.py`` (a common authoring
-        # mistake from leftover ``mkdir`` setup) used to fail much
-        # later with "missing tool.yaml or execute.py", masking the
-        # real problem (the empty dir).
-        single_file_stems = {
-            p.stem
-            for p in tools_dir.iterdir()
-            if p.is_file() and p.suffix == ".py" and not p.name.startswith("_")
-        }
-        multi_file_names = {p.name for p in tools_dir.iterdir() if p.is_dir()}
-        collisions = sorted(single_file_stems & multi_file_names)
-        if collisions:
-            msg = (
-                f"tool name collision in {tools_dir}: both single-file "
-                f"(tools/<name>.py) and multi-file (tools/<name>/) forms "
-                f"present for {collisions}. Pick one form per tool. If "
-                f"the directory is an empty leftover from setup, ``rmdir`` "
-                f"the empty tools/<name>/ directory."
-            )
-            if strict:
-                raise CartridgeSerializationError(msg)
-            logger.warning("%s; preferring single-file form", msg)
-            # In loose mode, drop the colliding multi-file dirs so the
-            # walk doesn't pick them up downstream.
-            multi_file_names -= set(collisions)
-
-        # ── schema-v2 single-file tool form ───────────────────
-        # ``tools/<name>.py`` (no surrounding directory) is a tool
-        # whose metadata lives in module-level dunders:
-        #   __name__         (defaults to the file stem)
-        #   __description__  (defaults to first docstring line)
-        #   __parameters__   (dict; defaults to {} = no params)
-        #   __concurrent_safe__, __free__, __timeout_s__ (optional)
-        # The module MUST export a callable named ``execute``.
-        # Cuts boilerplate for trivial tools without changing the
-        # multi-file form (still preferred for tools that need
-        # extensive YAML-side metadata or substantial code).
-        for tool_file in sorted(
-            p
-            for p in tools_dir.iterdir()
-            if p.is_file() and p.suffix == ".py" and not p.name.startswith("_")
-        ):
-            spec = _load_single_file_tool(tool_file, strict=strict, is_v2=is_v2)
-            if spec is not None:
-                is_overlay_tool = (
-                    tool_file.stem in overlay_tool_entries or spec.name in overlay_tool_entries
-                )
-                if is_overlay_tool and spec.name in protected_tools:
-                    raise CartridgeSerializationError(
-                        f"overlay tool {tool_file.name!r} cannot override protected tool {spec.name!r}"
-                    )
-                spec = _dc_replace(spec, origin="overlay" if is_overlay_tool else "cartridge")
-                registry.register(spec)
-
-        # ── multi-file tool form (existing) ───────────────────
-        for tool_dir in sorted(
-            p for p in tools_dir.iterdir() if p.is_dir() and p.name in multi_file_names
-        ):
-            spec_path = tool_dir / "tool.yaml"
-            execute_path = tool_dir / "execute.py"
-            if not spec_path.is_file() or not execute_path.is_file():
-                msg = (
-                    f"malformed tool dir {tool_dir} (missing tool.yaml or execute.py). "
-                    f"If this directory is an empty leftover, ``rmdir`` it; "
-                    f"if you meant a single-file tool, place the body at "
-                    f"``{tool_dir.with_suffix('.py')}`` instead."
-                )
-                if strict:
-                    raise CartridgeSerializationError(msg)
-                logger.warning("skipping %s", msg)
-                continue
-            yaml_payload = (
-                _load_yaml(
-                    _apply_runtime_substitutions(
-                        spec_path.read_text(encoding="utf-8"), render_runtime
-                    ),
-                    source_path=spec_path,
-                )
-                or {}
-            )
-            declared_tool_name = str(yaml_payload.get("name", tool_dir.name))
-            is_overlay_multi = (
-                tool_dir.name in overlay_tool_entries or declared_tool_name in overlay_tool_entries
-            )
-            if is_overlay_multi and declared_tool_name in protected_tools:
-                raise CartridgeSerializationError(
-                    f"overlay tool {tool_dir.name!r} cannot override protected tool {declared_tool_name!r}"
-                )
-            argument_schema = None
-            if "argument_validation" in yaml_payload:
-                from looplet.validation import _schema_from_payload
-
-                try:
-                    argument_schema = _schema_from_payload(yaml_payload["argument_validation"])
-                except (TypeError, ValueError) as exc:
-                    raise CartridgeSerializationError(
-                        f"invalid argument_validation in {spec_path}: {exc}"
-                    ) from exc
-            module = _import_module_from_path(execute_path, f"_chw_tool_{tool_dir.name}")
-            execute_fn = getattr(module, "execute", None)
-            if execute_fn is None:
-                # Fall back to the function whose name matches the YAML name.
-                execute_fn = getattr(module, str(yaml_payload.get("name", "")), None)
-            if not callable(execute_fn):
-                msg = (
-                    f"tool {tool_dir.name!r} has no callable execute "
-                    f"(looked for `execute` and `{yaml_payload.get('name', '')}` in {execute_path})"
-                )
-                if strict:
-                    raise CartridgeSerializationError(msg)
-                logger.warning("%s; skipping", msg)
-                continue
-            raw_parameters = yaml_payload.get("parameters", {}) or {}
-            if not isinstance(raw_parameters, dict):
-                msg = (
-                    f"tool {yaml_payload.get('name', tool_dir.name)!r} (in "
-                    f"{tool_dir.name!r}): tool.yaml ``parameters:`` must be a "
-                    f'mapping ("name: {{type: ...}}" entries), got '
-                    f"{type(raw_parameters).__name__}. Source: {spec_path}."
-                )
-                if strict:
-                    raise CartridgeSerializationError(msg)
-                logger.warning("%s; skipping tool", msg)
-                continue
-            # ── v2 cut: ``tags:`` on tools is a hook concern ─────
-            # Categorising tools so a hook can filter the catalog is a
-            # cross-cutting policy concern, not part of any tool's
-            # contract. Putting ``tags:`` on every tool.yaml couples
-            # tools to the policy that consumes them. v2 rejects the
-            # field; the principled alternative is to declare the
-            # categorisation in the consuming hook's config.yaml (see
-            # docs/cartridge.md exclusion table).
-            if is_v2 and yaml_payload.get("tags"):
-                raise CartridgeSerializationError(
-                    f"tool {yaml_payload.get('name', tool_dir.name)!r} "
-                    f"(in {spec_path}) declares ``tags: {yaml_payload['tags']!r}`` "
-                    f"but cartridge spec v2 removes the per-tool ``tags:`` "
-                    f"slot. Move the categorisation into the consuming hook's "
-                    f"config.yaml (e.g. ``kwargs.enrichment_tools: [...]``); "
-                    f"the hook owns the policy, the tool stays decoupled. "
-                    f'See docs/cartridge.md "Principled exclusions".'
-                )
-            # ── Optional ``description.md`` for prose descriptions ─
-            # When ``tools/<n>/description.md`` exists it WINS over
-            # ``tool.yaml: description:`` so authors can write a
-            # multi-paragraph capability spec (with Usage / Examples
-            # sections) without YAML block-scalar gymnastics. The
-            # YAML field stays as the short fallback used by tools
-            # that don't ship a description.md.
-            description_md = tool_dir / "description.md"
-            if description_md.is_file():
-                description_text = description_md.read_text(encoding="utf-8").rstrip()
-            else:
-                description_text = str(yaml_payload.get("description", ""))
-            spec = ToolSpec(
-                name=str(yaml_payload.get("name", tool_dir.name)),
-                description=description_text,
-                parameters=dict(raw_parameters),
-                execute=execute_fn,
-                concurrent_safe=bool(yaml_payload.get("concurrent_safe", False)),
-                free=bool(yaml_payload.get("free", False)),
-                timeout_s=yaml_payload.get("timeout_s"),
-                result_is_view=bool(yaml_payload.get("result_is_view", False)),
-                idempotency=str(yaml_payload.get("idempotency", "unknown")),
-                retryable=bool(yaml_payload.get("retryable", False)),
-                requires=list(yaml_payload.get("requires", []) or []),
-                capabilities=list(yaml_payload.get("capabilities", []) or []),
-                tags=list(yaml_payload.get("tags", []) or []),
-                render=dict(yaml_payload.get("render", {}) or {}),
-                origin=(
-                    "overlay"
-                    if tool_dir.name in overlay_tool_entries
-                    or str(yaml_payload.get("name", tool_dir.name)) in overlay_tool_entries
-                    else "cartridge"
-                ),
-            )
-            if spec.origin == "overlay" and spec.name in protected_tools:
-                raise CartridgeSerializationError(
-                    f"overlay tool {tool_dir.name!r} cannot override protected tool {spec.name!r}"
-                )
-            # Surface tool name ↔ directory name mismatches. The agent's
-            # system prompt and tool catalog use ``spec.name``, but
-            # users debug via the directory layout. A typo in
-            # ``name:`` silently registers the wrong tool name and
-            # makes the agent lose access to the tool. Warn (loose
-            # mode) or raise (strict mode) so the mismatch is caught
-            # at load time.
-            if spec.name != tool_dir.name:
-                msg = (
-                    f"tool name mismatch: directory is {tool_dir.name!r} but "
-                    f"tool.yaml declares name: {spec.name!r}. The registered "
-                    f"tool name will be {spec.name!r} (yaml wins). Rename "
-                    f"the directory or fix the yaml so they match."
-                )
-                if strict:
-                    raise CartridgeSerializationError(msg)
-                logger.warning("%s", msg)
-            # Surface ``requires:`` typos at load time. Without this,
-            # a tool that declares ``requires: [my_resoruce]`` (typo)
-            # silently receives ``ctx.resources["my_resoruce"] = None``
-            # at dispatch time and crashes deep inside its body with
-            # ``AttributeError`` - forcing the user to read a stack
-            # trace inside their own tool to find the typo. Validating
-            # here points at the ``tool.yaml`` line directly.
-            if spec.requires:
-                missing = [r for r in spec.requires if r not in resources]
-                if missing:
-                    available = sorted(resources)
-                    msg = (
-                        f"tool {spec.name!r} (in {tool_dir.name!r}) declares "
-                        f"requires: {missing} but no such resource is defined. "
-                        f"Available resources: {available}. "
-                        f"Add a ``resources/<name>.py`` builder or fix the "
-                        f"``requires:`` list in ``tool.yaml``."
-                    )
-                    if strict:
-                        raise CartridgeSerializationError(msg)
-                    logger.warning("%s; tool will receive None for missing resources", msg)
-            contract_errors = spec.contract_errors()
-            if contract_errors:
-                msg = (
-                    f"tool {spec.name!r} (in {spec_path}) has parameters/schema "
-                    f"contract errors; dispatch may return VALIDATION: "
-                    + "; ".join(contract_errors)
-                )
-                if strict:
-                    raise CartridgeSerializationError(msg)
-                logger.warning("%s", msg)
-            registry.register(spec)
-            if argument_schema is not None:
-                argument_schemas[spec.name] = argument_schema
-
-            # ``output_schema:`` on the done tool installs an
-            # OutputSchema validator on the LoopConfig so the loop
-            # validates the agent's done() args before terminating.
-            # The primary ``done_tool`` populates ``config.output_schema``;
-            # host-configured secondary ``done_tools`` populate
-            # ``config.done_tool_schemas[<sentinel>]`` so the loop can
-            # validate each sentinel's payload against its own schema
-            # (per principled-cartridge-v2 §"Per-sentinel output schema").
-            if isinstance(yaml_payload.get("output_schema"), dict):
-                from looplet.cartridge.spec_slots import compile_output_schema  # noqa: PLC0415
-
-                _is_primary = spec.name == config.done_tool and config.output_schema is None
-                _is_secondary = spec.name in (config.done_tools or [])
-                if _is_primary or _is_secondary:
-                    try:
-                        compiled = compile_output_schema(dict(yaml_payload["output_schema"]))
-                    except (ValueError, TypeError) as exc:
-                        msg = f"invalid output_schema in {spec_path}: {exc}"
-                        if strict:
-                            raise CartridgeSerializationError(msg) from exc
-                        logger.warning("%s; ignoring output_schema", msg)
-                    else:
-                        if _is_primary:
-                            config.output_schema = compiled
-                            config_sources["output_schema"] = str(spec_path.relative_to(root))
-                        if _is_secondary:
-                            config.done_tool_schemas[spec.name] = compiled
-                            config_sources["done_tool_schemas"] = str(spec_path.relative_to(root))
+    registry, argument_schemas = _load_tools_phase(
+        root,
+        strict=strict,
+        is_v2=is_v2,
+        render_runtime=render_runtime,
+        overlay_tool_entries=overlay_tool_entries,
+        protected_tools=protected_tools,
+        resources=resources,
+        config=config,
+        config_sources=config_sources,
+    )
 
     # Built-in tools - opt-in via ``builtin_tools:`` in config.yaml.
     # These are looplet-shipped tools (``subagent``, future helpers)
@@ -1660,100 +1847,7 @@ def _workspace_to_preset_inner(
     # adapters are stashed on ``preset.mcp_adapters`` for caller-side
     # cleanup (``preset.close()`` or ``with preset: ...``).
     _mcp_adapters = load_resources.mcp_adapters
-    if _mcp_servers_block:
-        from looplet.mcp import MCPToolAdapter, _register_mcp_tools  # noqa: PLC0415
-
-        for _srv_name, _srv_cfg in _mcp_servers_block.items():
-            if not isinstance(_srv_cfg, dict):
-                msg = (
-                    f"mcp_servers.{_srv_name} must be a mapping with "
-                    f"``command:`` (and optional ``env:``, ``timeout_s:``, "
-                    f"``tools:``); got {type(_srv_cfg).__name__}"
-                )
-                if strict:
-                    raise CartridgeSerializationError(msg)
-                logger.warning("%s; skipping", msg)
-                continue
-            _cmd = _srv_cfg.get("command")
-            if (
-                not _cmd
-                or not isinstance(_cmd, (str, list))
-                or (
-                    isinstance(_cmd, list)
-                    and any(not isinstance(part, str) or not part for part in _cmd)
-                )
-            ):
-                msg = f"mcp_servers.{_srv_name}: ``command:`` must be a string or nonempty argument list"
-                if strict:
-                    raise CartridgeSerializationError(msg)
-                logger.warning("%s; skipping", msg)
-                continue
-            _allow = _srv_cfg.get("tools")
-            if _allow is not None and not isinstance(_allow, list):
-                msg = f"mcp_servers.{_srv_name}.tools must be a list"
-                if strict:
-                    raise CartridgeSerializationError(msg)
-                logger.warning("%s; skipping server", msg)
-                continue
-            _allow_set: set[str] | None = (
-                {str(t) for t in _allow} if isinstance(_allow, list) else None
-            )
-            _srv_env = _srv_cfg.get("env")
-            if _srv_env is not None and (
-                not isinstance(_srv_env, dict)
-                or any(
-                    not isinstance(k, str) or not isinstance(v, str) for k, v in _srv_env.items()
-                )
-            ):
-                msg = f"mcp_servers.{_srv_name}.env must be a string mapping"
-                if strict:
-                    raise CartridgeSerializationError(msg)
-                logger.warning("%s; skipping server", msg)
-                continue
-            _srv_capabilities = _srv_cfg.get("capabilities")
-            if _srv_capabilities is not None and (
-                not isinstance(_srv_capabilities, list)
-                or any(not isinstance(capability, str) for capability in _srv_capabilities)
-            ):
-                msg = f"mcp_servers.{_srv_name}.capabilities must be a list of strings"
-                if strict:
-                    raise CartridgeSerializationError(msg)
-                logger.warning("%s; skipping server", msg)
-                continue
-            try:
-                _adapter_kwargs: dict[str, Any] = {
-                    "env": _srv_env,
-                    "timeout": float(_srv_cfg.get("timeout_s", 30.0)),
-                }
-                if _srv_capabilities is not None:
-                    _adapter_kwargs["capabilities"] = _srv_capabilities
-                for _option in (
-                    "inherit_env",
-                    "max_message_bytes",
-                    "max_pending_messages",
-                    "max_skipped_messages",
-                ):
-                    if _option in _srv_cfg:
-                        _adapter_kwargs[_option] = _srv_cfg[_option]
-                _adapter = MCPToolAdapter(_cmd, **_adapter_kwargs)
-                try:
-                    _register_mcp_tools(
-                        registry,
-                        [
-                            _dc_replace(_spec, origin=f"mcp:{_srv_name}")
-                            for _spec in _adapter.tools()
-                            if _allow_set is None or _spec.name in _allow_set
-                        ],
-                    )
-                except BaseException:
-                    _adapter.close()
-                    raise
-                _mcp_adapters.append(_adapter)
-            except Exception as exc:
-                msg = f"mcp_servers.{_srv_name}: failed to start MCP server ({_cmd!r}): {exc}"
-                if strict:
-                    raise CartridgeSerializationError(msg) from exc
-                logger.warning("%s; skipping server", msg)
+    _load_mcp_servers_phase(_mcp_servers_block, registry, _mcp_adapters, strict=strict)
 
     if argument_schemas:
         assert isinstance(registry, ValidatingToolRegistry)
@@ -1813,129 +1907,14 @@ def _workspace_to_preset_inner(
     # noisy merge conflicts. The ``order:`` directive lets workspace
     # authors keep stable directory names while still controlling
     # execution order via a small integer in each hook's config.yaml.
-    hooks: list[Any] = []
-    hooks_dir = root / CartridgeLayout.HOOKS_DIR
-    if hooks_dir.is_dir():
-        # First pass: collect (order_key, hook_dir) pairs so we can sort
-        # by explicit ``order:`` field with directory name as the
-        # tie-breaker.
-        hook_entries: list[tuple[Any, Path]] = []
-        for hook_dir in (p for p in hooks_dir.iterdir() if p.is_dir()):
-            cfg_yaml = hook_dir / "config.yaml"
-            order_value: int | float = float("inf")  # un-ordered hooks sort last
-            enabled = True
-            if cfg_yaml.is_file():
-                try:
-                    raw = cfg_yaml.read_text(encoding="utf-8")
-                    parsed = (
-                        _load_yaml(
-                            _apply_runtime_substitutions(raw, render_runtime),
-                            source_path=cfg_yaml,
-                        )
-                        or {}
-                    )
-                    if isinstance(parsed, dict):
-                        if "order" in parsed:
-                            order_value = int(parsed["order"])
-                        if "enabled" in parsed:
-                            enabled = bool(parsed["enabled"])
-                except (CartridgeSerializationError, ValueError, TypeError):
-                    # Malformed config.yaml will be re-raised below
-                    # with full context - here we just fall back to
-                    # alphabetical ordering for this hook.
-                    pass
-            # ``enabled: false`` lets workspace authors ablate a hook
-            # without renaming or deleting its directory - essential
-            # for ``extends:``-based ablation cells, where a child
-            # workspace toggles individual parent hooks off to measure
-            # their contribution.
-            if not enabled:
-                logger.info("skipping disabled hook %s", hook_dir.name)
-                continue
-            # Tuple sort: explicit order first, then directory name.
-            # When ``order_value == inf`` (no ``order:`` field), hooks
-            # sort by dirname only - the legacy behaviour.
-            hook_entries.append(((order_value, hook_dir.name), hook_dir))
-        hook_entries.sort(key=lambda x: x[0])
-        for _key, hook_dir in hook_entries:
-            hook_py = hook_dir / "hook.py"
-            cfg_yaml = hook_dir / "config.yaml"
-            hook_cfg = (
-                _load_yaml(
-                    _apply_runtime_substitutions(
-                        cfg_yaml.read_text(encoding="utf-8"), render_runtime
-                    ),
-                    source_path=cfg_yaml,
-                )
-                if cfg_yaml.is_file()
-                else {}
-            ) or {}
-            # ── kind: lep - an out-of-process hook (no hook.py) ──────
-            # A ``kind: lep`` hook ships only declarative data: a command
-            # to launch a policy server, the capability view it subscribes
-            # to, and a failure policy. The host bridges it via
-            # ``LEPHookAdapter`` so it is behaviourally identical to an
-            # in-process hook (HOOK_CARTRIDGE_DESIGN.md §3/§5).
-            if str(hook_cfg.get("kind") or "").lower() == "lep":
-                lep_hook = _build_lep_hook(hook_dir, hook_cfg, strict=strict)
-                if lep_hook is not None:
-                    hooks.append(lep_hook)
-                continue
-            if not hook_py.is_file():
-                msg = f"malformed hook dir {hook_dir} (missing hook.py)"
-                if strict:
-                    raise CartridgeSerializationError(msg)
-                logger.warning("skipping %s", msg)
-                continue
-            module = _import_module_from_path(hook_py, f"_chw_hook_{hook_dir.name}")
-            class_name = str(hook_cfg.get("class_name") or "")
-            if not class_name:
-                # Pick the first class defined in the module.
-                classes = [
-                    obj
-                    for name, obj in inspect.getmembers(module, inspect.isclass)
-                    if obj.__module__ == module.__name__
-                ]
-                if not classes:
-                    msg = f"hook {hook_dir.name!r} has no class in {hook_py}"
-                    if strict:
-                        raise CartridgeSerializationError(msg)
-                    logger.warning("%s; skipping", msg)
-                    continue
-                cls = classes[0]
-            else:
-                cls = getattr(module, class_name, None)
-                if cls is None:
-                    msg = (
-                        f"hook {hook_dir.name!r} declares class_name={class_name!r} "
-                        f"but module has no such class"
-                    )
-                    if strict:
-                        raise CartridgeSerializationError(msg)
-                    logger.warning("%s; skipping", msg)
-                    continue
-            kwargs = dict(hook_cfg.get("kwargs", {}) or {})
-            # Resolve ``"@<name>"`` references against the shared-resource
-            # registry so hooks can share live objects on reload.
-            kwargs = _resolve_refs(
-                kwargs,
-                resources,
-                runtime=runtime_dict,
-                source_path=str(cfg_yaml),
-                is_v2=is_v2,
-            )
-            try:
-                hooks.append(cls(**kwargs))
-            except TypeError as exc:
-                msg = (
-                    f"hook {hook_dir.name!r} ({class_name or cls.__name__}) could not be "
-                    f"instantiated with kwargs={kwargs} (in {cfg_yaml}): {exc}. "
-                    f"Implement to_config(self) -> dict on the hook class so the "
-                    f"workspace round-trip can capture its constructor kwargs."
-                )
-                if strict:
-                    raise CartridgeSerializationError(msg) from exc
-                logger.warning("%s; skipping hook", msg)
+    hooks = _load_hooks_phase(
+        root,
+        render_runtime=render_runtime,
+        resources=resources,
+        runtime_dict=runtime_dict,
+        is_v2=is_v2,
+        strict=strict,
+    )
 
     # Built-in hooks - symmetric to ``builtin_tools:``. Each entry is
     # either a string (name) or a single-key dict ``{name: {kwargs...}}``.

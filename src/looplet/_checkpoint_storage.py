@@ -50,8 +50,10 @@ class CheckpointDocuments:
     def __init__(self, directory: str | Path) -> None:
         self.path = Path(directory) / ".checkpoint-records.sqlite3"
         self._write_connection: sqlite3.Connection | None = None
+        self._write_finalizer: weakref.finalize | None = None
         self._file_identity: tuple[int, int] | None = None
         self._read_connection: sqlite3.Connection | None = None
+        self._read_finalizer: weakref.finalize | None = None
         self._read_identity: tuple[int, int] | None = None
         self._data_version: int | None = None
         self._encoders: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
@@ -96,9 +98,22 @@ class CheckpointDocuments:
         connection.execute("PRAGMA cache_size=-512")
         return connection
 
+    def _close_read_connection_unlocked(self) -> None:
+        if self._read_finalizer is not None:
+            self._read_finalizer.detach()
+            self._read_finalizer = None
+        if self._read_connection is not None:
+            try:
+                self._read_connection.close()
+            except sqlite3.Error:
+                pass
+            self._read_connection = None
+        self._read_identity = None
+
     def _get_read_connection(self) -> sqlite3.Connection:
         """Return a pooled connection for read-only queries (caller holds self._lock)."""
         if not self.path.is_file():
+            self._close_read_connection_unlocked()
             raise sqlite3.OperationalError("checkpoint database does not exist")
         identity = self.path.stat()
         file_id = (identity.st_dev, identity.st_ino)
@@ -106,32 +121,34 @@ class CheckpointDocuments:
             return self._write_connection
         if self._read_connection is not None and file_id == self._read_identity:
             return self._read_connection
-        if self._read_connection is not None:
-            try:
-                self._read_connection.close()
-            except sqlite3.Error:
-                pass
-            self._read_connection = None
-            self._read_identity = None
+        self._close_read_connection_unlocked()
         connection = self._connect(write=False)
-        weakref.finalize(self, connection.close)
+        self._read_finalizer = weakref.finalize(self, connection.close)
         self._read_connection = connection
         self._read_identity = file_id
         return connection
 
     def close(self) -> None:
-        """Close any cached SQLite write and read connections."""
+        """Close any cached SQLite write and read connections and clear caches."""
         with self._lock:
-            for attr in ("_write_connection", "_read_connection"):
-                conn = getattr(self, attr)
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except sqlite3.Error:
-                        pass
-                    setattr(self, attr, None)
+            if self._write_finalizer is not None:
+                self._write_finalizer.detach()
+                self._write_finalizer = None
+            if self._write_connection is not None:
+                try:
+                    self._write_connection.close()
+                except sqlite3.Error:
+                    pass
+                self._write_connection = None
+            self._close_read_connection_unlocked()
             self._file_identity = None
-            self._read_identity = None
+            self._data_version = None
+            self._verified_digests.clear()
+            self._spine_cache.clear()
+            self._seq_cursors.clear()
+            if self._record_cache is not None:
+                self._record_cache.clear()
+            self._record_cache_bytes = 0
 
     def _put(self, connection: sqlite3.Connection, value: Any) -> str:
         payload = json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8")
@@ -319,7 +336,7 @@ class CheckpointDocuments:
         with self._lock:
             if self._write_connection is None:
                 connection = self._connect(write=True)
-                weakref.finalize(self, connection.close)
+                self._write_finalizer = weakref.finalize(self, connection.close)
                 connection.execute(
                     "CREATE TEMP TABLE checkpoint_sequences (source TEXT, encoder TEXT, "
                     "generation INTEGER, revision INTEGER, length INTEGER, root TEXT, "

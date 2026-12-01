@@ -35,6 +35,7 @@ def _clone_checkpoint(checkpoint: Checkpoint) -> Checkpoint:
         tool_results_store=fast_clone(checkpoint.tool_results_store),
         metadata=fast_clone(checkpoint.metadata),
         domain_state=fast_clone(checkpoint.domain_state),
+        run_envelope=fast_clone(checkpoint.run_envelope),
     )
 
 

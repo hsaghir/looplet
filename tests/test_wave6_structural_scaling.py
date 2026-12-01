@@ -13,7 +13,16 @@ from looplet.context_projection import ContextProjection
 from looplet.conversation import ContentBlock, Message, MessageRole
 from looplet.run_records import RunEvent
 from looplet.run_store import MemoryRunStore
-from looplet.types import RunEnvelope, RunPhase, RunResult, RunStatus, ToolCall, ToolResult
+from looplet.types import (
+    ErrorKind,
+    RunEnvelope,
+    RunPhase,
+    RunResult,
+    RunStatus,
+    ToolCall,
+    ToolError,
+    ToolResult,
+)
 
 
 def test_fast_clone_preserves_types_and_isolates_mutations() -> None:
@@ -173,3 +182,84 @@ def test_checkpoint_documents_pools_read_connection_and_invalidates(tmp_path: Pa
     reader.close()
     assert reader._read_connection is None
     assert writer._write_connection is None
+
+
+def test_review_fixes_error_detail_run_envelope_and_close_cache_reset(tmp_path: Path) -> None:
+    # 1. ToolError.context and recovery_hint are detached by ContextProjection.
+    err_ctx: dict[str, Any] = {"attempt": [1]}
+    err_hint: dict[str, Any] = {"action": ["retry"]}
+    msg = Message(
+        role=MessageRole.TOOL,
+        content="failed",
+        tool_result=ToolResult(
+            tool="read",
+            args_summary="read",
+            data=None,
+            error="boom",
+            error_detail=ToolError(
+                kind=list(ErrorKind)[0],
+                message="boom",
+                retriable=True,
+                context=err_ctx,
+                recovery_hint=err_hint,
+            ),
+        ),
+    )
+
+    fake_cls = type(
+        "Message",
+        (),
+        {"__init__": lambda self, label: setattr(self, "metadata", {"label": label})},
+    )
+    custom: Any = fake_cls("keep")
+    proj = ContextProjection(
+        messages=(msg, custom),
+        default_prompt="p",
+        step_num=1,
+        task={},
+        tool_catalog="",
+    )
+    err_ctx["attempt"].append(2)
+    err_hint["action"].append("mut")
+    custom.metadata["label"] = "changed"
+    assert proj.messages[0].tool_result.error_detail.context == {"attempt": [1]}
+    assert proj.messages[0].tool_result.error_detail.recovery_hint == {"action": ["retry"]}
+    assert proj.messages[1].metadata == {"label": "keep"}
+
+    # 2. Checkpoint.run_envelope dict is isolated in MemoryRunStore.
+    store = MemoryRunStore()
+    env = RunEnvelope(run_id="run-env")
+    store.create(env)
+    cp_env: dict[str, Any] = {"run_id": "run-env", "tags": ["v1"]}
+    cp = Checkpoint(
+        step_number=1,
+        session_log_data={},
+        conversation_data={},
+        config_snapshot={},
+        tool_results_store={},
+        metadata={},
+        run_envelope=cp_env,
+    )
+    key = store.save_checkpoint("run-env", cp)
+    cp_env["tags"].append("mutated")
+    loaded = store.load_checkpoint("run-env", key)
+    assert loaded is not None and loaded.run_envelope == {"run_id": "run-env", "tags": ["v1"]}
+
+    # 3. CheckpointDocuments.close() resets caches and unlinked DB closes stale reader.
+    writer = CheckpointDocuments(tmp_path)
+    root = writer.save({"step": 1}, {"step": 1})
+    assert writer._verified_digests
+    writer.close()
+    assert writer._data_version is None
+    assert not writer._verified_digests
+    assert not writer._spine_cache
+
+    reader = CheckpointDocuments(tmp_path)
+    assert reader.load(root) == {"step": 1}
+    assert reader._read_connection is not None
+    (tmp_path / ".checkpoint-records.sqlite3").unlink()
+    try:
+        reader.load(root)
+    except ValueError:
+        pass
+    assert reader._read_connection is None

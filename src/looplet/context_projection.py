@@ -16,12 +16,14 @@ def _detach_message(msg: Any) -> Any:
     """Detach a Message or dict without full deepcopy memo overhead."""
     if type(msg) is dict:
         return fast_clone(msg)
-    if type(msg).__name__ == "Message" and hasattr(msg, "metadata"):
+    msg_type = type(msg)
+    if msg_type.__module__ == "looplet.conversation" and msg_type.__name__ == "Message":
         content = msg.content
         if type(content) is not str:
             content = [
                 replace(b, data=fast_clone(b.data))
-                if type(b).__name__ == "ContentBlock"
+                if type(b).__module__ == "looplet.conversation"
+                and type(b).__name__ == "ContentBlock"
                 else fast_clone(b)
                 for b in content
             ]
@@ -34,16 +36,28 @@ def _detach_message(msg: Any) -> Any:
             if msg.tool_call is not None
             else None
         )
-        tool_result = (
-            replace(
+        tool_result = None
+        if msg.tool_result is not None:
+            error_detail = msg.tool_result.error_detail
+            if error_detail is not None:
+                if (
+                    type(error_detail).__module__ == "looplet.types"
+                    and type(error_detail).__name__ == "ToolError"
+                ):
+                    error_detail = replace(
+                        error_detail,
+                        context=fast_clone(error_detail.context),
+                        recovery_hint=fast_clone(error_detail.recovery_hint),
+                    )
+                else:
+                    error_detail = fast_clone(error_detail)
+            tool_result = replace(
                 msg.tool_result,
                 data=fast_clone(msg.tool_result.data),
+                error_detail=error_detail,
                 warnings=fast_clone(msg.tool_result.warnings),
                 metadata=fast_clone(msg.tool_result.metadata),
             )
-            if msg.tool_result is not None
-            else None
-        )
         return replace(
             msg,
             content=content,

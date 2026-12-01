@@ -8,7 +8,6 @@ import re
 import sqlite3
 import weakref
 from collections import OrderedDict
-from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 from threading import RLock
@@ -52,6 +51,8 @@ class CheckpointDocuments:
         self.path = Path(directory) / ".checkpoint-records.sqlite3"
         self._write_connection: sqlite3.Connection | None = None
         self._file_identity: tuple[int, int] | None = None
+        self._read_connection: sqlite3.Connection | None = None
+        self._read_identity: tuple[int, int] | None = None
         self._data_version: int | None = None
         self._encoders: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
         self._lock = RLock()
@@ -94,6 +95,43 @@ class CheckpointDocuments:
             )
         connection.execute("PRAGMA cache_size=-512")
         return connection
+
+    def _get_read_connection(self) -> sqlite3.Connection:
+        """Return a pooled connection for read-only queries (caller holds self._lock)."""
+        if not self.path.is_file():
+            raise sqlite3.OperationalError("checkpoint database does not exist")
+        identity = self.path.stat()
+        file_id = (identity.st_dev, identity.st_ino)
+        if self._write_connection is not None and file_id == self._file_identity:
+            return self._write_connection
+        if self._read_connection is not None and file_id == self._read_identity:
+            return self._read_connection
+        if self._read_connection is not None:
+            try:
+                self._read_connection.close()
+            except sqlite3.Error:
+                pass
+            self._read_connection = None
+            self._read_identity = None
+        connection = self._connect(write=False)
+        weakref.finalize(self, connection.close)
+        self._read_connection = connection
+        self._read_identity = file_id
+        return connection
+
+    def close(self) -> None:
+        """Close any cached SQLite write and read connections."""
+        with self._lock:
+            for attr in ("_write_connection", "_read_connection"):
+                conn = getattr(self, attr)
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    setattr(self, attr, None)
+            self._file_identity = None
+            self._read_identity = None
 
     def _put(self, connection: sqlite3.Connection, value: Any) -> str:
         payload = json.dumps(value, allow_nan=False, separators=(",", ":")).encode("utf-8")
@@ -389,21 +427,14 @@ class CheckpointDocuments:
 
         try:
             with self._lock:
-                if self._write_connection is not None and self.path.is_file():
-                    identity = self.path.stat()
-                    if (identity.st_dev, identity.st_ino) == self._file_identity:
-                        version = self._write_connection.execute("PRAGMA data_version").fetchone()[
-                            0
-                        ]
-                        if version != self._data_version:
-                            self._verified_digests.clear()
-                            self._spine_cache.clear()
-                            self._seq_cursors.clear()
-                            self._data_version = version
-                        if verified is self._verified_digests:
-                            visit(self._write_connection, root)
-                            return
-            with closing(self._connect(write=False)) as connection:
+                connection = self._get_read_connection()
+                if connection is self._write_connection:
+                    version = connection.execute("PRAGMA data_version").fetchone()[0]
+                    if version != self._data_version:
+                        self._verified_digests.clear()
+                        self._spine_cache.clear()
+                        self._seq_cursors.clear()
+                        self._data_version = version
                 visit(connection, root)
         except sqlite3.Error as error:
             raise ValueError("cannot read checkpoint records") from error
@@ -462,11 +493,6 @@ class CheckpointDocuments:
 
         try:
             with self._lock:
-                if self._write_connection is not None and self.path.is_file():
-                    identity = self.path.stat()
-                    if (identity.st_dev, identity.st_ino) == self._file_identity:
-                        return _load_from(self._write_connection)
-            with closing(self._connect(write=False)) as connection:
-                return _load_from(connection)
+                return _load_from(self._get_read_connection())
         except sqlite3.Error as error:
             raise ValueError("cannot read checkpoint records") from error

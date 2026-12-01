@@ -2,14 +2,56 @@
 
 from __future__ import annotations
 
-import copy
 import inspect
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
+from looplet.backend_contract import fast_clone
 from looplet.context_plan import ContextPlan
 
 __all__ = ["ContextProjection"]
+
+
+def _detach_message(msg: Any) -> Any:
+    """Detach a Message or dict without full deepcopy memo overhead."""
+    if type(msg) is dict:
+        return fast_clone(msg)
+    if type(msg).__name__ == "Message" and hasattr(msg, "metadata"):
+        content = msg.content
+        if type(content) is not str:
+            content = [
+                replace(b, data=fast_clone(b.data))
+                if type(b).__name__ == "ContentBlock"
+                else fast_clone(b)
+                for b in content
+            ]
+        tool_call = (
+            replace(
+                msg.tool_call,
+                args=fast_clone(msg.tool_call.args),
+                metadata=fast_clone(msg.tool_call.metadata),
+            )
+            if msg.tool_call is not None
+            else None
+        )
+        tool_result = (
+            replace(
+                msg.tool_result,
+                data=fast_clone(msg.tool_result.data),
+                warnings=fast_clone(msg.tool_result.warnings),
+                metadata=fast_clone(msg.tool_result.metadata),
+            )
+            if msg.tool_result is not None
+            else None
+        )
+        return replace(
+            msg,
+            content=content,
+            tool_call=tool_call,
+            tool_result=tool_result,
+            metadata=fast_clone(msg.metadata),
+        )
+    return fast_clone(msg)
 
 
 def model_turn_context(state: Any) -> dict[str, Any]:
@@ -70,9 +112,9 @@ class ContextProjection:
 
     def __post_init__(self) -> None:
         """Detach nested prompt inputs from live loop state."""
-        object.__setattr__(self, "messages", tuple(copy.deepcopy(self.messages)))
-        object.__setattr__(self, "task", copy.deepcopy(self.task))
-        object.__setattr__(self, "state_summary", copy.deepcopy(self.state_summary))
+        object.__setattr__(self, "messages", tuple(_detach_message(msg) for msg in self.messages))
+        object.__setattr__(self, "task", fast_clone(self.task))
+        object.__setattr__(self, "state_summary", fast_clone(self.state_summary))
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly diagnostic view without live messages."""
@@ -85,9 +127,9 @@ class ContextProjection:
                 if self.model_turn_id is not None
                 else {}
             ),
-            "task": copy.deepcopy(self.task),
+            "task": fast_clone(self.task),
             "tool_catalog": self.tool_catalog,
-            "state_summary": copy.deepcopy(self.state_summary),
+            "state_summary": fast_clone(self.state_summary),
             "context_history": self.context_history,
             "session_log": self.session_log,
             "briefing": self.briefing,

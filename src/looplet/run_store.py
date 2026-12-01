@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import os
 import tempfile
@@ -15,11 +14,39 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Protocol, Sequence, runtime_checkable
 
 from looplet.artifact_compat import _artifact_path
+from looplet.backend_contract import fast_clone
 from looplet.checkpoint import Checkpoint, validate_checkpoint_identity
 from looplet.run_records import ArtifactRef, RunEvent, RunRecord
 from looplet.types import RunEnvelope, RunResult
 
 __all__ = ["RunStore", "MemoryRunStore", "FileRunStore"]
+
+
+def _clone_event(event: RunEvent) -> RunEvent:
+    return replace(event, payload=fast_clone(event.payload))
+
+
+def _clone_checkpoint(checkpoint: Checkpoint) -> Checkpoint:
+    return replace(
+        checkpoint,
+        session_log_data=fast_clone(checkpoint.session_log_data),
+        conversation_data=fast_clone(checkpoint.conversation_data),
+        config_snapshot=fast_clone(checkpoint.config_snapshot),
+        tool_results_store=fast_clone(checkpoint.tool_results_store),
+        metadata=fast_clone(checkpoint.metadata),
+        domain_state=fast_clone(checkpoint.domain_state),
+    )
+
+
+def _clone_record(record: RunRecord, *, events: tuple[RunEvent, ...] | None = None) -> RunRecord:
+    return replace(
+        record,
+        metadata=fast_clone(record.metadata),
+        result=fast_clone(record.result),
+        events=(
+            events if events is not None else tuple(_clone_event(event) for event in record.events)
+        ),
+    )
 
 
 class _RunLock:
@@ -139,7 +166,7 @@ class MemoryRunStore:
             if envelope.run_id in self._records:
                 raise FileExistsError(f"run already exists: {envelope.run_id}")
             record = RunRecord.create(envelope, metadata=metadata)
-            self._records[envelope.run_id] = copy.deepcopy(record)
+            self._records[envelope.run_id] = _clone_record(record)
             self._events[envelope.run_id] = []
             return record
 
@@ -151,7 +178,7 @@ class MemoryRunStore:
                 updated_at=event.timestamp,
             )
             self._records[record.run_id] = updated
-            self._events.setdefault(record.run_id, []).append(copy.deepcopy(event))
+            self._events.setdefault(record.run_id, []).append(_clone_event(event))
 
     def save_checkpoint(self, run_id: str, checkpoint: Checkpoint) -> str:
         with self._lock:
@@ -165,7 +192,7 @@ class MemoryRunStore:
                 updated_at=max(record.updated_at, checkpoint.created_at),
                 checkpoint_keys=_ordered_checkpoint_keys(record.checkpoint_keys, key),
             )
-            self._checkpoints[(run_id, key)] = copy.deepcopy(checkpoint)
+            self._checkpoints[(run_id, key)] = _clone_checkpoint(checkpoint)
             return key
 
     def load_checkpoint(self, run_id: str, key: str) -> Checkpoint | None:
@@ -173,7 +200,7 @@ class MemoryRunStore:
             checkpoint = self._checkpoints.get((run_id, Path(key).name))
             if checkpoint is not None:
                 validate_checkpoint_identity(checkpoint, run_id)
-            return copy.deepcopy(checkpoint)
+            return None if checkpoint is None else _clone_checkpoint(checkpoint)
 
     def complete(
         self,
@@ -196,10 +223,10 @@ class MemoryRunStore:
                 artifact_refs=tuple(artifacts),
                 events=(),
             )
-            self._records[run_id] = copy.deepcopy(updated)
-            return replace(
-                copy.deepcopy(updated),
-                events=tuple(copy.deepcopy(self._events.get(run_id, ()))),
+            self._records[run_id] = _clone_record(updated)
+            return _clone_record(
+                updated,
+                events=tuple(_clone_event(e) for e in self._events.get(run_id, ())),
             )
 
     def load(self, run_id: str) -> RunRecord | None:
@@ -207,15 +234,15 @@ class MemoryRunStore:
             record = self._records.get(run_id)
             if record is None:
                 return None
-            return replace(
-                copy.deepcopy(record),
-                events=tuple(copy.deepcopy(self._events.get(run_id, ()))),
+            return _clone_record(
+                record,
+                events=tuple(_clone_event(e) for e in self._events.get(run_id, ())),
             )
 
     def events(self, run_id: str) -> tuple[RunEvent, ...]:
         with self._lock:
             self._require(run_id)
-            return tuple(copy.deepcopy(self._events.get(run_id, ())))
+            return tuple(_clone_event(e) for e in self._events.get(run_id, ()))
 
     def _require(self, run_id: str) -> RunRecord:
         record = self._records.get(run_id)
@@ -493,7 +520,7 @@ class FileRunStore:
             cached = self._header_cache.get(run_id)
             if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
                 self._header_cache.move_to_end(run_id)
-                header: RunRecord | None = copy.deepcopy(cached[2])
+                header: RunRecord | None = _clone_record(cached[2])
             else:
                 header = None
         if header is None:
@@ -503,7 +530,7 @@ class FileRunStore:
             )
             with self._lock:
                 self._header_cache.pop(run_id, None)
-                self._header_cache[run_id] = (st.st_mtime_ns, st.st_size, copy.deepcopy(header))
+                self._header_cache[run_id] = (st.st_mtime_ns, st.st_size, _clone_record(header))
                 while len(self._header_cache) > 64:
                     self._header_cache.popitem(last=False)
         header = self._rehydrate_record_blobs_unlocked(run_id, header)

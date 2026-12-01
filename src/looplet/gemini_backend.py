@@ -11,7 +11,7 @@ import base64
 import inspect
 import json
 import os
-from typing import Any, AsyncGenerator, Callable, Generator
+from typing import Any, AsyncGenerator, Callable, Generator, Sequence
 
 from looplet.backend_contract import (
     TerminalLLMError,
@@ -542,9 +542,16 @@ class _GeminiBase(_ConversationBackend):
         max_tokens: int | None,
         system_prompt: str,
         temperature: float | None,
+        images: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         snapshot = getattr(self, "_conversation_input", None)
         contents = _gemini_conversation_contents(snapshot, prompt)
+        if images:
+            _append_gemini_turn(
+                contents,
+                "user",
+                [_to_gemini_image_part({"url": img}) for img in images],
+            )
         config: dict[str, Any] = {}
         if system_prompt:
             config["system_instruction"] = system_prompt
@@ -625,6 +632,7 @@ class GeminiBackend(_GeminiBase):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
     ) -> str:
         del cache_breakpoints
@@ -634,6 +642,7 @@ class GeminiBackend(_GeminiBase):
             max_tokens=max_tokens,
             system_prompt=system_prompt,
             temperature=temperature,
+            images=images,
         )
         response = self._request_client().models.generate_content(**call_kwargs)
         self._capture_gemini_response(response, has_tool_use=False)
@@ -647,6 +656,7 @@ class GeminiBackend(_GeminiBase):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
@@ -660,6 +670,7 @@ class GeminiBackend(_GeminiBase):
                 max_tokens=max_tokens,
                 system_prompt=system_prompt,
                 temperature=temperature,
+                images=images,
                 cache_breakpoints=cache_breakpoints,
                 on_chunk=on_chunk,
                 on_tool_call=on_tool_call,
@@ -671,6 +682,7 @@ class GeminiBackend(_GeminiBase):
             max_tokens=max_tokens,
             system_prompt=system_prompt,
             temperature=temperature,
+            images=images,
         )
         response = self._request_client().models.generate_content(**call_kwargs)
         blocks = _gemini_response_to_blocks(response)
@@ -687,6 +699,7 @@ class GeminiBackend(_GeminiBase):
         max_tokens: int | None = None,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
     ) -> Generator[str, None, None]:
         """Yield text chunks synchronously from ``models.generate_content_stream``."""
@@ -697,6 +710,7 @@ class GeminiBackend(_GeminiBase):
             max_tokens=max_tokens,
             system_prompt=system_prompt,
             temperature=temperature,
+            images=images,
         )
         stream_resp = self._request_client().models.generate_content_stream(**call_kwargs)
         last_chunk: Any = None
@@ -733,6 +747,7 @@ class GeminiBackend(_GeminiBase):
         max_tokens: int | None = None,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
@@ -745,6 +760,7 @@ class GeminiBackend(_GeminiBase):
             max_tokens=max_tokens,
             system_prompt=system_prompt,
             temperature=temperature,
+            images=images,
         )
         stream_resp = self._request_client().models.generate_content_stream(**call_kwargs)
         assembler = _GeminiToolStreamAssembler(on_chunk=on_chunk, on_tool_call=on_tool_call)
@@ -822,6 +838,7 @@ class AsyncGeminiBackend(_GeminiBase):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
     ) -> str:
         del cache_breakpoints
@@ -831,6 +848,7 @@ class AsyncGeminiBackend(_GeminiBase):
             max_tokens=max_tokens,
             system_prompt=system_prompt,
             temperature=temperature,
+            images=images,
         )
         response = await self._request_client().aio.models.generate_content(**call_kwargs)
         self._capture_gemini_response(response, has_tool_use=False)
@@ -844,6 +862,7 @@ class AsyncGeminiBackend(_GeminiBase):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
@@ -857,6 +876,7 @@ class AsyncGeminiBackend(_GeminiBase):
                 max_tokens=max_tokens,
                 system_prompt=system_prompt,
                 temperature=temperature,
+                images=images,
                 cache_breakpoints=cache_breakpoints,
                 on_chunk=on_chunk,
                 on_tool_call=on_tool_call,
@@ -868,6 +888,7 @@ class AsyncGeminiBackend(_GeminiBase):
             max_tokens=max_tokens,
             system_prompt=system_prompt,
             temperature=temperature,
+            images=images,
         )
         response = await self._request_client().aio.models.generate_content(**call_kwargs)
         blocks = _gemini_response_to_blocks(response)
@@ -884,6 +905,7 @@ class AsyncGeminiBackend(_GeminiBase):
         max_tokens: int | None = None,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
     ) -> AsyncGenerator[str, None]:
         """Yield text chunks asynchronously from ``client.aio.models.generate_content_stream``."""
@@ -894,6 +916,7 @@ class AsyncGeminiBackend(_GeminiBase):
             max_tokens=max_tokens,
             system_prompt=system_prompt,
             temperature=temperature,
+            images=images,
         )
         stream_resp = await self._request_client().aio.models.generate_content_stream(**call_kwargs)
         last_chunk: Any = None
@@ -928,6 +951,7 @@ class AsyncGeminiBackend(_GeminiBase):
         max_tokens: int | None = None,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
@@ -940,6 +964,7 @@ class AsyncGeminiBackend(_GeminiBase):
             max_tokens=max_tokens,
             system_prompt=system_prompt,
             temperature=temperature,
+            images=images,
         )
         stream_resp = await self._request_client().aio.models.generate_content_stream(**call_kwargs)
         assembler = _GeminiToolStreamAssembler(on_chunk=on_chunk, on_tool_call=on_tool_call)

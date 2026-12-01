@@ -510,3 +510,43 @@ def test_v0_legacy_without_artifact_descriptor(tmp_path: Path) -> None:
     diff_ok = diff_eval_runs(before_with_manifest, after)
     assert diff_ok.valid is True
     assert diff_ok.exit_code == 0
+
+
+def test_terminal_control_escaping_and_symlink_confinement(tmp_path: Path) -> None:
+    before = _write_run(tmp_path / "before")
+    after = _write_run(
+        tmp_path / "after",
+        stop_reason="done\x1b[31mFAKE",
+        artifacts={"tests_ok": True, "bad\x1b[2Jkey": "v"},
+        results=[
+            EvalResult(name="eval_accuracy", score=1.0, label="pass\x1b[32m"),
+            EvalResult(name="eval_tests", score=1.0, label="pass"),
+        ],
+    )
+    diff = diff_eval_runs(before, after)
+    text = diff.format_text()
+    assert "\x1b" not in text
+    assert "\\x1b[31mFAKE" in text
+    assert "\\x1b[2Jkey" in text
+
+    # Batch directory with escaping symlink fails closed.
+    outside = _write_run(tmp_path / "outside_run", case_id="case_alpha")
+    batch_before = tmp_path / "batch_before"
+    batch_after = tmp_path / "batch_after"
+    _write_run(batch_before / "case_alpha", case_id="case_alpha")
+    batch_after.mkdir()
+    (batch_after / "case_alpha").symlink_to(outside, target_is_directory=True)
+
+    diff_escape = diff_eval_runs(batch_before, batch_after)
+    assert diff_escape.valid is False
+    assert diff_escape.exit_code == 2
+    assert any("escaping or broken link" in f for f in diff_escape.integrity_failures)
+
+    # Batch directory with broken symlink fails closed.
+    batch_broken = tmp_path / "batch_broken"
+    batch_broken.mkdir()
+    _write_run(batch_broken / "case_alpha", case_id="case_alpha")
+    (batch_broken / "dangling").symlink_to(tmp_path / "does_not_exist")
+    diff_broken = diff_eval_runs(batch_before, batch_broken)
+    assert diff_broken.valid is False
+    assert diff_broken.exit_code == 2

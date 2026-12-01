@@ -50,10 +50,19 @@ _SINGLE_RUN_MARKERS = (
 )
 
 
+def _escape_terminal_controls(text: str) -> str:
+    """Escape C0/C1 control characters (including ANSI ESC) for safe display."""
+    if not any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text):
+        return text
+    return "".join(
+        f"\\x{ord(ch):02x}" if (ord(ch) < 32 or 127 <= ord(ch) <= 159) else ch for ch in text
+    )
+
+
 def _sanitize_label(raw: Any) -> str | None:
     if raw is None:
         return None
-    text = " ".join(str(raw).split())
+    text = _escape_terminal_controls(" ".join(str(raw).split()))
     if not text:
         return None
     if len(text) > 64:
@@ -103,6 +112,8 @@ def _safe_load_error_reason(exc: BaseException, *, side: str) -> str:
         return f"{side}: malformed trajectory.json"
     if "conflicting grader expectations" in lower:
         return f"{side}: conflicting grader expectations between trajectory and case.json"
+    if "escaping or broken link" in lower or "outside" in lower and "link" in lower:
+        return f"{side}: escaping or broken link in saved eval directory"
     if "no saved eval runs" in lower:
         return f"{side}: directory contains no saved eval runs"
     if "not a directory" in lower:
@@ -169,16 +180,27 @@ def _load_side(
             raise FileNotFoundError(f"{side} path does not exist")
         if not root.is_dir():
             raise ValueError(f"{side} path is not a directory")
-        if any((root / marker).exists() for marker in _SINGLE_RUN_MARKERS):
+        if any(
+            (root / marker).exists() or (root / marker).is_symlink()
+            for marker in _SINGLE_RUN_MARKERS
+        ):
             return [load_eval_run(root)], "single"
-        children = sorted(
-            (
-                child
-                for child in root.iterdir()
-                if child.is_dir() and not child.name.startswith(".")
-            ),
-            key=lambda item: item.name,
-        )
+        resolved_root = root.resolve()
+        children: list[Path] = []
+        for child in sorted(root.iterdir(), key=lambda item: item.name):
+            if child.name.startswith("."):
+                continue
+            if child.is_symlink():
+                if not child.exists():
+                    raise ValueError(f"{side} batch directory contains escaping or broken link")
+                try:
+                    child.resolve().relative_to(resolved_root)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"{side} batch directory contains escaping or broken link"
+                    ) from exc
+            if child.is_dir():
+                children.append(child)
         if not children:
             raise ValueError(f"{side} directory contains no saved eval runs")
         return [load_eval_run(child) for child in children], "batch"
@@ -503,29 +525,35 @@ class EvalRunDiff:
             lines.append("")
             lines.append("Case mismatch:")
             if mismatch["only_in_before"]:
-                lines.append(f"  only in before: {', '.join(mismatch['only_in_before'])}")
+                safe_before = [_escape_terminal_controls(c) for c in mismatch["only_in_before"]]
+                lines.append(f"  only in before: {', '.join(safe_before)}")
             if mismatch["only_in_after"]:
-                lines.append(f"  only in after:  {', '.join(mismatch['only_in_after'])}")
+                safe_after = [_escape_terminal_controls(c) for c in mismatch["only_in_after"]]
+                lines.append(f"  only in after:  {', '.join(safe_after)}")
 
         md = d["manifest_diff"]
         if any(md.values()):
             lines.append("")
             lines.append("Grader inventory changes:")
             for name in md["added"]:
-                lines.append(f"  + {name}")
+                lines.append(f"  + {_escape_terminal_controls(name)}")
             for name in md["removed"]:
                 tag = " [REMOVED REQUIRED]" if name in md["removed_required"] else ""
-                lines.append(f"  - {name}{tag}")
+                lines.append(f"  - {_escape_terminal_controls(name)}{tag}")
             for name in md["downgraded_required"]:
-                lines.append(f"  ~ {name} [DOWNGRADED: required -> optional]")
+                lines.append(
+                    f"  ~ {_escape_terminal_controls(name)} [DOWNGRADED: required -> optional]"
+                )
             for name in md["promoted_required"]:
-                lines.append(f"  ~ {name} [PROMOTED: optional -> required]")
+                lines.append(
+                    f"  ~ {_escape_terminal_controls(name)} [PROMOTED: optional -> required]"
+                )
 
         if d["integrity_failures"]:
             lines.append("")
             lines.append("Integrity / validity failures:")
             for failure in d["integrity_failures"]:
-                lines.append(f"  ! {failure}")
+                lines.append(f"  ! {_escape_terminal_controls(failure)}")
 
         cases = d["cases"]
         if cases:
@@ -540,21 +568,29 @@ class EvalRunDiff:
             else:
                 lines.append("Cases:")
                 for case in visible_cases:
-                    lines.append(f"  case {case['id']}:")
+                    lines.append(f"  case {_escape_terminal_controls(case['id'])}:")
                     sr = case["stop_reason"]
                     if sr["changed"] or include_unchanged:
                         if sr["changed"]:
-                            lines.append(f"    stop_reason: {sr['before']} -> {sr['after']}")
+                            lines.append(
+                                f"    stop_reason: {_escape_terminal_controls(sr['before'])} "
+                                f"-> {_escape_terminal_controls(sr['after'])}"
+                            )
                         else:
-                            lines.append(f"    stop_reason: {sr['after']} (unchanged)")
+                            lines.append(
+                                f"    stop_reason: {_escape_terminal_controls(sr['after'])} "
+                                "(unchanged)"
+                            )
 
                     ak = case["artifact_keys"]
                     if ak["changed"]:
                         parts: list[str] = []
                         if ak["added"]:
-                            parts.append(f"added=[{', '.join(ak['added'])}]")
+                            safe_added = [_escape_terminal_controls(k) for k in ak["added"]]
+                            parts.append(f"added=[{', '.join(safe_added)}]")
                         if ak["removed"]:
-                            parts.append(f"removed=[{', '.join(ak['removed'])}]")
+                            safe_removed = [_escape_terminal_controls(k) for k in ak["removed"]]
+                            parts.append(f"removed=[{', '.join(safe_removed)}]")
                         lines.append(f"    artifact_keys: {'; '.join(parts)}")
 
                     visible_collectors = [
@@ -568,13 +604,14 @@ class EvalRunDiff:
                     if visible_collectors:
                         lines.append("    collectors:")
                         for col in visible_collectors:
+                            col_name = _escape_terminal_controls(col["name"])
                             if col["changed"]:
                                 lines.append(
-                                    f"      ~ {col['name']}: "
+                                    f"      ~ {col_name}: "
                                     f"{col['before_status']} -> {col['after_status']}"
                                 )
                             else:
-                                lines.append(f"      = {col['name']}: {col['after_status']}")
+                                lines.append(f"      = {col_name}: {col['after_status']}")
 
                     visible_graders = [
                         g
@@ -588,15 +625,14 @@ class EvalRunDiff:
                             change = grader["change"]
                             b_snap = grader["before"]
                             a_snap = grader["after"]
+                            g_name = _escape_terminal_controls(grader["name"])
                             if change == "added" and a_snap is not None:
                                 req = " [required]" if a_snap["required"] else ""
-                                lines.append(
-                                    f"      + {grader['name']}{req}: {_format_snapshot(a_snap)}"
-                                )
+                                lines.append(f"      + {g_name}{req}: {_format_snapshot(a_snap)}")
                             elif change == "removed" and b_snap is not None:
                                 req = " [was required]" if b_snap["required"] else ""
                                 lines.append(
-                                    f"      - {grader['name']}{req}: was {_format_snapshot(b_snap)}"
+                                    f"      - {g_name}{req}: was {_format_snapshot(b_snap)}"
                                 )
                             elif change == "changed" and b_snap is not None and a_snap is not None:
                                 if b_snap["required"] != a_snap["required"]:
@@ -608,14 +644,13 @@ class EvalRunDiff:
                                 else:
                                     req = ""
                                 lines.append(
-                                    f"      ~ {grader['name']}{req}: "
+                                    f"      ~ {g_name}{req}: "
                                     f"{_format_snapshot(b_snap)} -> {_format_snapshot(a_snap)}"
                                 )
                             elif a_snap is not None:
                                 req = " [required]" if a_snap["required"] else ""
                                 lines.append(
-                                    f"      = {grader['name']}{req}: "
-                                    f"{_format_snapshot(a_snap)} (unchanged)"
+                                    f"      = {g_name}{req}: {_format_snapshot(a_snap)} (unchanged)"
                                 )
                     if suppressed_graders > 0:
                         lines.append(f"    ({suppressed_graders} unchanged grader(s) suppressed)")

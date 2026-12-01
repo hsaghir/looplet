@@ -234,7 +234,8 @@ class _NativeTurnRecovery:
 
     def __init__(self, backend: Any, limit: int) -> None:
         import inspect
-        from copy import deepcopy
+
+        from looplet.backend_contract import fast_clone
 
         self.continuations = 0
         self.calls = 0
@@ -262,7 +263,7 @@ class _NativeTurnRecovery:
                 self._restore = None
                 self._restartable = False
             else:
-                self._checkpoint = deepcopy(snapshot)
+                self._checkpoint = fast_clone(snapshot)
 
     def begin_call(self, prompt: str) -> None:
         self.calls += 1
@@ -290,7 +291,8 @@ class _NativeTurnRecovery:
 
     def restart_options(self, options: dict[str, Any]) -> dict[str, Any] | None:
         import inspect
-        from copy import deepcopy
+
+        from looplet.backend_contract import fast_clone
 
         maximum = options.get("max_tokens")
         if (
@@ -303,7 +305,7 @@ class _NativeTurnRecovery:
             return None
         if self._restore is not None:
             try:
-                restored = self._restore(deepcopy(self._checkpoint))
+                restored = self._restore(fast_clone(self._checkpoint))
                 if inspect.isawaitable(restored):
                     if inspect.iscoroutine(restored):
                         restored.close()

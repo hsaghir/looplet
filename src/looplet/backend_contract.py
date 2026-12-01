@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator, Protocol, runtime_checkable
+from typing import Any, Callable, Iterator, Protocol, TypeVar, runtime_checkable
 
 from looplet.types import (
     CheckpointableLLMBackend,
@@ -270,38 +270,40 @@ class BackendWrapper:
             object.__setattr__(self, name, value)
 
 
+_T = TypeVar("_T")
 _JSON_SCALAR_TYPES = (str, bool, int, float)
-_IMMUTABLE_CLONE_TYPES = (str, bool, int, float, bytes)
+_IMMUTABLE_CLONE_TYPES: frozenset[type] = frozenset((str, bool, int, float, bytes, type(None)))
 
 
-def fast_clone(value: Any, _depth: int = 0) -> Any:
+def fast_clone(
+    value: _T,
+    _depth: int = 0,
+    _imm: frozenset[type] = _IMMUTABLE_CLONE_TYPES,
+    _type: Any = type,
+) -> _T:
     """Clone nested containers without stdlib deepcopy memo overhead."""
-    if value is None or type(value) in _IMMUTABLE_CLONE_TYPES:
+    value_type = _type(value)
+    if value_type in _imm:
         return value
     if _depth > 64:
         return copy.deepcopy(value)
-    value_type = type(value)
     if value_type is list:
-        return [
-            item
-            if (item is None or type(item) in _IMMUTABLE_CLONE_TYPES)
-            else fast_clone(item, _depth + 1)
-            for item in value
+        return [  # type: ignore[return-value]
+            item if _type(item) in _imm else fast_clone(item, _depth + 1)
+            for item in value  # type: ignore[attr-defined]
         ]
-    if value_type is tuple:
-        return tuple(
-            item
-            if (item is None or type(item) in _IMMUTABLE_CLONE_TYPES)
-            else fast_clone(item, _depth + 1)
-            for item in value
-        )
     if value_type is dict:
-        return {
-            (k if type(k) in _IMMUTABLE_CLONE_TYPES else fast_clone(k, _depth + 1)): (
-                v if (v is None or type(v) in _IMMUTABLE_CLONE_TYPES) else fast_clone(v, _depth + 1)
+        return {  # type: ignore[return-value]
+            (k if _type(k) in _imm else fast_clone(k, _depth + 1)): (
+                v if _type(v) in _imm else fast_clone(v, _depth + 1)
             )
-            for k, v in value.items()
+            for k, v in value.items()  # type: ignore[attr-defined]
         }
+    if value_type is tuple:
+        return tuple(  # type: ignore[return-value]
+            item if _type(item) in _imm else fast_clone(item, _depth + 1)
+            for item in value  # type: ignore[attr-defined]
+        )
     return copy.deepcopy(value)
 
 

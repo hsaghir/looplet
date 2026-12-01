@@ -75,7 +75,6 @@ import time
 import uuid
 import warnings
 from collections.abc import Sequence
-from copy import deepcopy
 from dataclasses import dataclass, field
 from difflib import get_close_matches
 from pathlib import Path
@@ -89,6 +88,7 @@ from looplet.artifact_compat import (
     read_artifact_descriptor,
     write_artifact_descriptor,
 )
+from looplet.backend_contract import fast_clone
 
 if TYPE_CHECKING:
     from argparse import Namespace
@@ -285,7 +285,7 @@ class EvalReport:
     _data: dict[str, Any] = field(repr=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "_data", deepcopy(self._data))
+        object.__setattr__(self, "_data", fast_clone(self._data))
 
     @property
     def passed(self) -> bool:
@@ -301,11 +301,11 @@ class EvalReport:
 
     @property
     def grader_manifest(self) -> list[dict[str, Any]]:
-        return deepcopy(self._data["grader_manifest"])
+        return fast_clone(self._data["grader_manifest"])
 
     @property
     def cases(self) -> list[dict[str, Any]]:
-        return deepcopy(self._data["cases"])
+        return fast_clone(self._data["cases"])
 
     @property
     def integrity_failures(self) -> list[str]:
@@ -313,7 +313,7 @@ class EvalReport:
 
     def to_dict(self) -> dict[str, Any]:
         """Return an independent JSON-safe assessment snapshot."""
-        return deepcopy(self._data)
+        return fast_clone(self._data)
 
     def save(self, path: str | Path, *, evidence: dict[str, str | Path] | None = None) -> Path:
         """Save a separate assessment without replacing reports or saved evidence."""
@@ -369,12 +369,12 @@ class EvalReport:
         if grader_manifest is None:
             manifests = [record.context.metadata.get("eval_grader_manifest") for record in records]
             grader_manifest = (
-                deepcopy(manifests[0]) if manifests and isinstance(manifests[0], list) else []
+                fast_clone(manifests[0]) if manifests and isinstance(manifests[0], list) else []
             )
             if not grader_manifest or any(item != grader_manifest for item in manifests):
                 integrity_failures.append("Missing or inconsistent recorded grader inventory")
         else:
-            grader_manifest = deepcopy(grader_manifest)
+            grader_manifest = fast_clone(grader_manifest)
 
         expected_names = _resolve_expected_graders(expected_graders)
         if expected_names:
@@ -2715,7 +2715,7 @@ def _rescore_eval_records(
     graded = []
     for record in records:
         results = eval_run(selected, record.context, judge_llm=judge_llm)
-        record.context.metadata["eval_grader_manifest"] = deepcopy(manifest)
+        record.context.metadata["eval_grader_manifest"] = fast_clone(manifest)
         graded.append(record._replace(results=results))
     return graded, manifest
 
@@ -3029,7 +3029,7 @@ class EvalHook:
         self._context = ctx
 
         self._results = eval_run(self.evaluators, ctx, judge_llm=self.judge_llm)
-        ctx.metadata["eval_grader_manifest"] = deepcopy(self._grader_manifest)
+        ctx.metadata["eval_grader_manifest"] = fast_clone(self._grader_manifest)
 
         if self.verbose:
             print(f"\n{'─' * 50}")
@@ -3217,7 +3217,7 @@ def _assess_eval_records(
 ) -> dict[str, Any]:
     """Apply one verdict policy to trusted results and a frozen grader inventory."""
     _validate_eval_policy(threshold=threshold, version=version)
-    manifest = deepcopy(grader_manifest)
+    manifest = fast_clone(grader_manifest)
     if version == 2 and any(
         not isinstance(item, dict)
         or not isinstance(item.get("name"), str)

@@ -2103,6 +2103,7 @@ def composable_loop(
     *,
     max_steps: int | None = None,
     system_prompt: str | None = None,
+    images: Sequence[str] | None = None,
 ) -> Generator[Step, None, Any]:
     """Run the synchronous tool-calling loop and yield recorded steps.
 
@@ -2126,6 +2127,7 @@ def composable_loop(
             An omitted state also receives this limit. A supplied config is updated in place.
         system_prompt: Optional override for ``config.system_prompt``.
             A supplied config is updated in place; live host controls retain their identity.
+        images: Optional sequence of image URLs or data URIs attached to the initial task turn.
 
     Yields:
         A ``Step`` for each recorded loop step, including failed tool calls.
@@ -2138,7 +2140,9 @@ def composable_loop(
     Early closure marks an unfinished run as stopped, not completed.
     """
     from looplet.harness import prepare_harness_run
+    from looplet.turn_engine import _normalize_loop_images
 
+    normalized_images = _normalize_loop_images(images)
     effective_config = _resolve_loop_config(
         config, max_steps=max_steps, system_prompt=system_prompt
     )
@@ -2161,6 +2165,7 @@ def composable_loop(
             session_log=prepared.session_log,
             stream=stream,
             conversation=conversation,
+            images=normalized_images or None,
             _finalizer=finalizer,
             _checkpoint_store=prepared.checkpoint_store,
             _initial_checkpoint=prepared.initial_checkpoint,
@@ -2193,6 +2198,7 @@ def run_result(
     state: AgentState | None = None,
     max_steps: int | None = None,
     system_prompt: str | None = None,
+    images: Sequence[str] | None = None,
     **kwargs: Any,
 ) -> RunResult:
     """Consume and close the ordinary loop, returning its accepted output and status.
@@ -2206,7 +2212,15 @@ def run_result(
     if state is None:
         state = _resolve_loop_state(None, config)
     with closing(
-        composable_loop(llm, task=task, tools=tools, config=config, state=state, **kwargs)
+        composable_loop(
+            llm,
+            task=task,
+            tools=tools,
+            config=config,
+            state=state,
+            images=images,
+            **kwargs,
+        )
     ) as steps:
         for _step in steps:
             pass
@@ -2332,6 +2346,7 @@ def _composable_loop_impl(
     *,
     max_steps: int | None = None,
     system_prompt: str | None = None,
+    images: Sequence[str] | None = None,
     _finalizer: _LoopFinalizer | None = None,
     _checkpoint_store: Any = None,
     _initial_checkpoint: Any = None,
@@ -2416,6 +2431,7 @@ def _composable_loop_impl(
                 checkpoint_store=_checkpoint_store,
                 initial_checkpoint=_initial_checkpoint,
                 compact_service=_compact_service,
+                images=images,
                 make_tool_ctx=lambda tc, sn, eff_llm: _build_tool_ctx(
                     config,
                     tools=tools,

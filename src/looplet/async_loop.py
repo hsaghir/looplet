@@ -426,6 +426,7 @@ async def async_composable_loop(
     *,
     max_steps: int | None = None,
     system_prompt: str | None = None,
+    images: Sequence[str] | None = None,
 ) -> AsyncGenerator[Step, None]:
     """Run the asynchronous tool-calling loop and yield recorded steps.
 
@@ -449,6 +450,7 @@ async def async_composable_loop(
             An omitted state also receives this limit. A supplied config is updated in place.
         system_prompt: Optional override for ``config.system_prompt``.
             A supplied config is updated in place; live host controls retain their identity.
+        images: Optional sequence of image URLs or data URIs attached to the initial task turn.
 
     Yields:
         A ``Step`` for each recorded loop step, including failed tool calls.
@@ -458,7 +460,9 @@ async def async_composable_loop(
     Early closure marks an unfinished run as stopped, not completed.
     """
     from looplet.harness import prepare_harness_run_async
+    from looplet.turn_engine import _normalize_loop_images
 
+    normalized_images = _normalize_loop_images(images)
     effective_config = _resolve_loop_config(
         config, max_steps=max_steps, system_prompt=system_prompt
     )
@@ -487,6 +491,7 @@ async def async_composable_loop(
             session_log=prepared.session_log,
             stream=stream,
             conversation=conversation,
+            images=normalized_images or None,
             _finalizer=finalizer,
             _checkpoint_store=prepared.checkpoint_store,
             _initial_checkpoint=prepared.initial_checkpoint,
@@ -549,6 +554,7 @@ async def run_result_async(
     state: AgentState | None = None,
     max_steps: int | None = None,
     system_prompt: str | None = None,
+    images: Sequence[str] | None = None,
     **kwargs: Any,
 ) -> RunResult:
     """Await and close the ordinary async loop, returning its accepted output and status.
@@ -562,7 +568,15 @@ async def run_result_async(
     if state is None:
         state = _resolve_loop_state(None, config)
     async with aclosing(
-        async_composable_loop(llm, task=task, tools=tools, config=config, state=state, **kwargs)
+        async_composable_loop(
+            llm,
+            task=task,
+            tools=tools,
+            config=config,
+            state=state,
+            images=images,
+            **kwargs,
+        )
     ) as steps:
         async for _step in steps:
             pass
@@ -583,6 +597,7 @@ async def _async_composable_loop_impl(
     *,
     max_steps: int | None = None,
     system_prompt: str | None = None,
+    images: Sequence[str] | None = None,
     _finalizer: Any = None,
     _checkpoint_store: Any = None,
     _initial_checkpoint: Any = None,
@@ -675,6 +690,7 @@ async def _async_composable_loop_impl(
             checkpoint_store=_checkpoint_store,
             initial_checkpoint=_initial_checkpoint,
             compact_service=_compact_service,
+            images=images,
             make_tool_ctx=_make_async_tool_ctx,
             make_stream_executor=lambda: AsyncStreamingToolExecutor(
                 tools, max_concurrent=stream_workers

@@ -94,7 +94,7 @@ The same rule applies to custom backends that implement only `generate(...)`.
 
 ```bash
 export ANTHROPIC_API_KEY=...
-export ANTHROPIC_MODEL=claude-sonnet-4-20250514
+export ANTHROPIC_MODEL=claude-sonnet-4-6
 ```
 
 `looplet doctor` probes the configured provider.

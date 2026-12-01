@@ -6,7 +6,7 @@ import copy
 import inspect
 import logging
 import time
-from collections.abc import AsyncIterator, Generator
+from collections.abc import AsyncIterator, Generator, Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -15,6 +15,20 @@ if TYPE_CHECKING:
     from looplet.types import ToolCall
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_loop_images(images: Sequence[str] | None) -> tuple[str, ...]:
+    """Validate and materialize initial multimodal image inputs for a loop run."""
+    if images is None:
+        return ()
+    if isinstance(images, (str, bytes)) or not isinstance(images, Sequence):
+        raise TypeError("images must be a sequence of image URLs or data URIs")
+    normalized: list[str] = []
+    for item in images:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("each image must be a non-empty string URL or data URI")
+        normalized.append(item)
+    return tuple(normalized)
 
 
 # ── Sans-I/O Effect Algebra ──────────────────────────────────────
@@ -1501,6 +1515,7 @@ def _run_primary_llm_turn_gen(
     usage_calls: int,
     LLMCallStartEventCls: Any,
     LLMCallEndEventCls: Any,
+    turn_images: tuple[str, ...] = (),
 ) -> Generator[Any, Any, tuple[Any, list[dict[str, Any]], int, int, int, bool]]:
     """Run preflight overflow check or execute the primary LLM call for a turn.
 
@@ -1641,6 +1656,15 @@ def _run_primary_llm_turn_gen(
     def _on_stream_reset() -> bool:
         return stream_submitted_count == 0
 
+    effective_generate_kwargs: dict[str, Any] | None = (
+        dict(config.generate_kwargs) if config.generate_kwargs else None
+    )
+    if turn_images:
+        if effective_generate_kwargs is None:
+            effective_generate_kwargs = {"images": list(turn_images)}
+        elif "images" not in effective_generate_kwargs:
+            effective_generate_kwargs["images"] = list(turn_images)
+
     try:
         llm_result = yield _CallLLM(
             effective_llm,
@@ -1654,7 +1678,7 @@ def _run_primary_llm_turn_gen(
                 "cancel_token": config.cancel_token,
                 "max_continuations": config.max_turn_continuations,
                 "cache_breakpoints": cache_bps,
-                "generate_kwargs": config.generate_kwargs or None,
+                "generate_kwargs": effective_generate_kwargs,
                 "should_continue": lambda: not _deadline_expired(loop_ctx),
                 "on_chunk": _emit_chunk if chunk_emitters else None,
                 "on_tool_call": _on_stream_tool_call if stream_state.executor is not None else None,
@@ -2041,6 +2065,7 @@ def run_turn_machine(
     on_turn_llm_selected: Callable[[Any], None] | None = None,
     build_final_trace: bool = True,
     active_stream_box: list[Any] | None = None,
+    images: Sequence[str] | None = None,
 ) -> Generator[Any, Any, Any]:
     """Unified Sans-I/O turn machine shared by ``composable_loop`` and ``async_composable_loop``."""
     from looplet.assistant_turns import _AssistantTurns
@@ -2050,7 +2075,7 @@ def run_turn_machine(
         validate_checkpoint_identity,
     )
     from looplet.context_plan import ContextSourceSelector
-    from looplet.conversation import Conversation
+    from looplet.conversation import ContentBlock, Conversation, Message, MessageRole
     from looplet.events import LifecycleEvent as _LE
     from looplet.history import HistoryRecorder
     from looplet.hook_decision import normalize_hook_return
@@ -2076,6 +2101,7 @@ def run_turn_machine(
 
     assert tools is not None
     assert state is not None
+    initial_images = _normalize_loop_images(images)
     t0 = time.time()
     perf_t0 = time.perf_counter()
     active_conv = explicit_conversation if explicit_conversation is not None else Conversation()
@@ -2127,6 +2153,16 @@ def run_turn_machine(
         resume_loop_state=resume_loop_state,
         replaying=replaying,
     )
+    if initial_images and not any(
+        m.metadata.get("kind") == "initial_images" for m in active_conv.messages
+    ):
+        active_conv.append(
+            Message(
+                role=MessageRole.USER,
+                content=[ContentBlock(kind="image", data={"url": img}) for img in initial_images],
+                metadata={"origin": "host", "kind": "initial_images"},
+            )
+        )
     bind_state_attributes(
         state, task=task, conversation=active_conv, run_envelope=config.run_envelope
     )
@@ -2568,6 +2604,17 @@ def run_turn_machine(
                 s_meta.setdefault("speculative_tool_receipts", []).extend(receipts)
             return receipts
 
+        use_text_turn_images = (
+            bool(initial_images)
+            and not resumed
+            and step_num == 1
+            and (
+                not typed_turns
+                or turns is None
+                or getattr(effective_llm, "conversation_mode", "text") == "text"
+            )
+        )
+
         (
             llm_result,
             discarded_stream_receipts,
@@ -2602,6 +2649,7 @@ def run_turn_machine(
             usage_calls=usage_calls,
             LLMCallStartEventCls=_LLMCallStartEvent,
             LLMCallEndEventCls=_LLMCallEndEvent,
+            turn_images=initial_images if use_text_turn_images else (),
         )
         if deadline_exceeded:
             stop_reason = "deadline_exceeded"

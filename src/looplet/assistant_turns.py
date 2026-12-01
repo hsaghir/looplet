@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import inspect
 import json
@@ -19,6 +18,7 @@ from looplet.backend_contract import (
     _ModelRequestCapture,
     backend_attribute,
     backend_request_policy,
+    fast_clone,
     json_snapshot,
     single_model_request,
 )
@@ -112,7 +112,7 @@ class _AssistantTurns:
             }
         if not isinstance(saved, dict) or saved.get("schema") != TURN_STATE_SCHEMA:
             raise ValueError("unsupported assistant-turn state schema")
-        saved = copy.deepcopy(saved)
+        saved = fast_clone(saved)
         if type(saved.get("policy_required")) is not bool:
             raise ValueError("invalid assistant-turn policy declaration")
         if saved.get("terminal_status"):
@@ -172,7 +172,7 @@ class _AssistantTurns:
                 raise ValueError("invalid saved assistant-turn request size")
         from looplet._storage import TrackedList
 
-        self.data = copy.deepcopy(saved)
+        self.data = fast_clone(saved)
         self.data["requests"] = TrackedList(self.data.get("requests", ()))
         metadata[TURN_STATE_KEY] = self.data
         self.checkpoint: Callable[[], None] | None = None
@@ -182,7 +182,7 @@ class _AssistantTurns:
         self, domain_checkpoint: Any, *, capture_backend_state: bool = True
     ) -> Callable[[Any], dict[str, Any]]:
         def snapshot(loop_ctx: Any) -> dict[str, Any]:
-            domain = copy.deepcopy(domain_checkpoint(loop_ctx) if domain_checkpoint else {})
+            domain = fast_clone(domain_checkpoint(loop_ctx) if domain_checkpoint else {})
             method = getattr(getattr(self, "backend", None), "checkpoint_state", None)
             if capture_backend_state and callable(method):
                 backend_state = method()
@@ -190,7 +190,7 @@ class _AssistantTurns:
                     if inspect.iscoroutine(backend_state):
                         backend_state.close()
                     raise TypeError("backend checkpoint_state must be synchronous")
-                domain["llm"] = copy.deepcopy(backend_state)
+                domain["llm"] = fast_clone(backend_state)
             return domain
 
         return snapshot
@@ -208,7 +208,7 @@ class _AssistantTurns:
 
         if loop_ctx.phase.value == "terminal":
             self.data["terminal_status"] = loop_ctx.status.value
-        domain = copy.deepcopy(domain_checkpoint(loop_ctx) if domain_checkpoint else {})
+        domain = fast_clone(domain_checkpoint(loop_ctx) if domain_checkpoint else {})
         step_number = (
             (self.state.steps[-1].number if self.state.steps else 0)
             if type(self.state) is DefaultState
@@ -357,11 +357,11 @@ class _AssistantTurns:
         if not calls:
             self.data.pop("pending_model_call", None)
         elif len(calls) == 1:
-            self.data["pending_model_call"] = copy.deepcopy(calls[0])
+            self.data["pending_model_call"] = fast_clone(calls[0])
         else:
             self.data["pending_model_call"] = {
-                **copy.deepcopy(calls[0]),
-                "calls": copy.deepcopy(calls),
+                **fast_clone(calls[0]),
+                "calls": fast_clone(calls),
             }
 
     def admit(self, backend: Any = None, *, allow_inflight: bool = False) -> int:
@@ -419,7 +419,7 @@ class _AssistantTurns:
             metadata = getattr(self.state, "metadata", self.metadata)
             if isinstance(metadata, dict):
                 metadata["usage_total"] = totals
-                metadata["last_usage"] = copy.deepcopy(self.data["requests"][-1]["usage"])
+                metadata["last_usage"] = fast_clone(self.data["requests"][-1]["usage"])
         stats = getattr(self.state, "_looplet_run_stats", None)
         if isinstance(stats, dict):
             stats["llm_calls"] = self.call_total(stats.get("llm_calls", 0))
@@ -485,7 +485,7 @@ def restore_assistant_checkpoint(
         raise ValueError("unsupported assistant-turn checkpoint schema")
     from looplet.types import ErrorKind, Step, ToolCall, ToolError, ToolResult
 
-    records = copy.deepcopy(checkpoint.metadata.get("assistant_steps", []))
+    records = fast_clone(checkpoint.metadata.get("assistant_steps", []))
     restored = []
     for record in records:
         result = record["tool_result"]
@@ -501,11 +501,9 @@ def restore_assistant_checkpoint(
             )
         )
     state.steps[:] = restored
-    state.metadata[TURN_STATE_KEY] = copy.deepcopy(saved)
-    state.metadata.update(copy.deepcopy(checkpoint.metadata.get("assistant_usage", {})))
-    setattr(
-        state, "_looplet_run_stats", copy.deepcopy(checkpoint.metadata.get("assistant_stats", {}))
-    )
+    state.metadata[TURN_STATE_KEY] = fast_clone(saved)
+    state.metadata.update(fast_clone(checkpoint.metadata.get("assistant_usage", {})))
+    setattr(state, "_looplet_run_stats", fast_clone(checkpoint.metadata.get("assistant_stats", {})))
     setattr(state, "_accepted_terminal_tool", checkpoint.metadata.get("accepted_terminal_tool"))
     previous = checkpoint.config_snapshot
     remaining = previous.get("budget_remaining", config.max_steps)
@@ -631,7 +629,7 @@ class _AdmissionBackend:
                 if not callable(reset) or self.conversation_input is None:
                     raise _AdmissionDenied("unsupported_context")
                 try:
-                    acknowledged = reset(copy.deepcopy(self.conversation_input))
+                    acknowledged = reset(fast_clone(self.conversation_input))
                 except TerminalLLMError as error:
                     raise _AdmissionDenied(error.termination_reason) from error
                 if inspect.isawaitable(acknowledged):
@@ -712,7 +710,7 @@ class _AdmissionBackend:
         self, record: dict[str, Any], response_chars: int, usage: dict[str, int] | None
     ) -> None:
         reported = usage if usage is not None else getattr(self.backend, "last_usage", None)
-        snapshot = copy.deepcopy(reported) if isinstance(reported, dict) else None
+        snapshot = fast_clone(reported) if isinstance(reported, dict) else None
         with self.turns.admission_lock:
             record["response_chars"] = response_chars
             if snapshot is not None:

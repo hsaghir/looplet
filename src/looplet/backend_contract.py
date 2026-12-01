@@ -10,6 +10,7 @@ instance checks use static inspection and do not follow ``__getattr__``.
 
 from __future__ import annotations
 
+import copy
 import inspect
 import json
 from contextlib import contextmanager
@@ -270,6 +271,38 @@ class BackendWrapper:
 
 
 _JSON_SCALAR_TYPES = (str, bool, int, float)
+_IMMUTABLE_CLONE_TYPES = (str, bool, int, float, bytes)
+
+
+def fast_clone(value: Any, _depth: int = 0) -> Any:
+    """Clone nested containers without stdlib deepcopy memo overhead."""
+    if value is None or type(value) in _IMMUTABLE_CLONE_TYPES:
+        return value
+    if _depth > 64:
+        return copy.deepcopy(value)
+    value_type = type(value)
+    if value_type is list:
+        return [
+            item
+            if (item is None or type(item) in _IMMUTABLE_CLONE_TYPES)
+            else fast_clone(item, _depth + 1)
+            for item in value
+        ]
+    if value_type is tuple:
+        return tuple(
+            item
+            if (item is None or type(item) in _IMMUTABLE_CLONE_TYPES)
+            else fast_clone(item, _depth + 1)
+            for item in value
+        )
+    if value_type is dict:
+        return {
+            (k if type(k) in _IMMUTABLE_CLONE_TYPES else fast_clone(k, _depth + 1)): (
+                v if (v is None or type(v) in _IMMUTABLE_CLONE_TYPES) else fast_clone(v, _depth + 1)
+            )
+            for k, v in value.items()
+        }
+    return copy.deepcopy(value)
 
 
 def _json_key(key: Any) -> str:

@@ -280,3 +280,117 @@ def test_responses_invalid_transport_raises() -> None:
         OpenAIResponsesBackend(dummy_client, transport="grpc")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Unsupported Responses transport"):
         AsyncOpenAIResponsesBackend(dummy_client, transport="grpc")  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_websocket_stale_eof_before_first_event_reconnects_and_async_reset_drains() -> None:
+    # 1. Sync pooled WS silently closes with StopIteration after create() on Turn 2 -> reconnects!
+    sync_connects = 0
+    sync_scripts: list[list[Any]] = [
+        [
+            {"type": "response.output_text.delta", "delta": "T1"},
+            {"type": "response.completed", "response": _make_completed_response("s1", text="T1")},
+        ],
+        [],  # Server sent ConnectionClosedOK -> StopIteration before first event on reused WS!
+        [
+            {"type": "response.output_text.delta", "delta": "T2"},
+            {"type": "response.completed", "response": _make_completed_response("s2", text="T2")},
+        ],
+    ]
+
+    class StaleSyncConn:
+        def __init__(self) -> None:
+            self._q: list[Any] = []
+            self.response = SimpleNamespace(
+                create=lambda **_kw: self._q.extend(sync_scripts.pop(0))
+            )
+
+        def __iter__(self) -> "StaleSyncConn":
+            return self
+
+        def __next__(self) -> Any:
+            if not self._q:
+                raise StopIteration
+            return self._q.pop(0)
+
+    class StaleSyncMgr:
+        def __enter__(self) -> StaleSyncConn:
+            nonlocal sync_connects
+            sync_connects += 1
+            return StaleSyncConn()
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    sb = OpenAIResponsesBackend(
+        SimpleNamespace(
+            responses=SimpleNamespace(connect=lambda: StaleSyncMgr()), close=lambda: None
+        ),
+        model="gpt-6-luna",
+        transport="websocket",
+    )
+    assert sb.generate("1") == "T1"
+    assert sb.generate("2") == "T2"
+    assert sync_connects == 2
+    sb.close()
+
+    # 2. Async pooled WS silently hits StopAsyncIteration + reset_conversation drains on aclose().
+    async_connects = 0
+    async_exits = 0
+    async_scripts: list[list[Any]] = [
+        [
+            {"type": "response.output_text.delta", "delta": "A1"},
+            {"type": "response.completed", "response": _make_completed_response("a1", text="A1")},
+        ],
+        [],  # Stale reused socket hits StopAsyncIteration before first event!
+        [
+            {"type": "response.output_text.delta", "delta": "A2"},
+            {"type": "response.completed", "response": _make_completed_response("a2", text="A2")},
+        ],
+    ]
+
+    class StaleAsyncConn:
+        def __init__(self) -> None:
+            self._q: list[Any] = []
+            self.response = SimpleNamespace(create=self._create)
+
+        async def _create(self, **_kw: Any) -> None:
+            self._q.extend(async_scripts.pop(0))
+
+        def __aiter__(self) -> "StaleAsyncConn":
+            return self
+
+        async def __anext__(self) -> Any:
+            if not self._q:
+                raise StopAsyncIteration
+            return self._q.pop(0)
+
+    class StaleAsyncMgr:
+        async def __aenter__(self) -> StaleAsyncConn:
+            nonlocal async_connects
+            async_connects += 1
+            return StaleAsyncConn()
+
+        async def __aexit__(self, *_a: Any) -> None:
+            nonlocal async_exits
+            async_exits += 1
+
+    async def _noop_close() -> None:
+        return None
+
+    ab = AsyncOpenAIResponsesBackend(
+        SimpleNamespace(
+            responses=SimpleNamespace(connect=lambda: StaleAsyncMgr()), close=_noop_close
+        ),
+        model="gpt-6-luna",
+        transport="websocket",
+    )
+    assert await ab.generate("1") == "A1"
+    assert await ab.generate("2") == "A2"
+    assert async_connects == 2
+    assert async_exits == 1
+
+    ab.reset_conversation()
+    assert ab._ws_conn is None
+    await ab.aclose()
+    assert async_exits == 2

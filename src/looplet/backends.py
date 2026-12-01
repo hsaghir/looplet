@@ -2602,12 +2602,23 @@ class _SyncWebSocketTurnStream:
     """Turn-scoped iterator over a pooled sync Responses WebSocket connection.
 
     Keeps the underlying WebSocket open for reuse when a turn reaches a clean
-    terminal event, and closes it if interrupted mid-turn or errored.
+    terminal event, transparently reconnects once if a reused socket closed
+    before yielding its first event, and closes it if interrupted mid-turn.
     """
 
-    def __init__(self, backend: "OpenAIResponsesBackend", conn: Any) -> None:
+    def __init__(
+        self,
+        backend: "OpenAIResponsesBackend",
+        conn: Any,
+        *,
+        ws_kwargs: dict[str, Any],
+        reused: bool,
+    ) -> None:
         self._backend = backend
         self._conn = conn
+        self._ws_kwargs = ws_kwargs
+        self._reused = reused
+        self._received_any = False
         self._iter = iter(conn)
         self._done = False
         self._clean_boundary = False
@@ -2619,7 +2630,18 @@ class _SyncWebSocketTurnStream:
     def __next__(self) -> Any:
         if self._done or self._closed:
             raise StopIteration
-        event = next(self._iter)
+        try:
+            event = next(self._iter)
+        except (StopIteration, Exception):
+            if self._reused and not self._received_any:
+                self._reused = False
+                conn = self._backend._reconnect_ws_sync_locked(self._ws_kwargs)
+                self._conn = conn
+                self._iter = iter(conn)
+                event = next(self._iter)
+            else:
+                raise
+        self._received_any = True
         etype = _event_field(event, "type")
         if etype in _WS_TERMINAL_EVENTS:
             self._done = True
@@ -2640,10 +2662,23 @@ class _SyncWebSocketTurnStream:
 class _AsyncWebSocketTurnStream:
     """Turn-scoped async iterator over a pooled async Responses WebSocket connection."""
 
-    def __init__(self, backend: "AsyncOpenAIResponsesBackend", conn: Any, lock: Any) -> None:
+    def __init__(
+        self,
+        backend: "AsyncOpenAIResponsesBackend",
+        conn: Any,
+        lock: Any,
+        *,
+        ws_kwargs: dict[str, Any],
+        reused: bool,
+        loop_id: int,
+    ) -> None:
         self._backend = backend
         self._conn = conn
         self._lock = lock
+        self._ws_kwargs = ws_kwargs
+        self._reused = reused
+        self._loop_id = loop_id
+        self._received_any = False
         self._aiter = conn.__aiter__()
         self._done = False
         self._clean_boundary = False
@@ -2655,7 +2690,20 @@ class _AsyncWebSocketTurnStream:
     async def __anext__(self) -> Any:
         if self._done or self._closed:
             raise StopAsyncIteration
-        event = await self._aiter.__anext__()
+        try:
+            event = await self._aiter.__anext__()
+        except (StopAsyncIteration, Exception):
+            if self._reused and not self._received_any:
+                self._reused = False
+                conn = await self._backend._reconnect_ws_async_locked(
+                    self._ws_kwargs, self._loop_id
+                )
+                self._conn = conn
+                self._aiter = conn.__aiter__()
+                event = await self._aiter.__anext__()
+            else:
+                raise
+        self._received_any = True
         etype = _event_field(event, "type")
         if etype in _WS_TERMINAL_EVENTS:
             self._done = True
@@ -2752,6 +2800,14 @@ class OpenAIResponsesBackend(_ConversationBackend):
                 except Exception:  # noqa: BLE001
                     pass
 
+    def _reconnect_ws_sync_locked(self, ws_kwargs: dict[str, Any]) -> Any:
+        self._close_ws_sync_locked()
+        mgr = self._request_client().responses.connect()
+        self._ws_conn = mgr.__enter__()
+        self._ws_manager = mgr
+        self._ws_conn.response.create(**ws_kwargs)
+        return self._ws_conn
+
     def _open_responses_stream(self, kwargs: dict[str, Any]) -> Any:
         if self._transport != "websocket":
             return self._request_client().responses.create(**kwargs)
@@ -2766,14 +2822,12 @@ class OpenAIResponsesBackend(_ConversationBackend):
             try:
                 self._ws_conn.response.create(**ws_kwargs)
             except Exception:
-                self._close_ws_sync_locked()
                 if not reused:
+                    self._close_ws_sync_locked()
                     raise
-                mgr = self._request_client().responses.connect()
-                self._ws_conn = mgr.__enter__()
-                self._ws_manager = mgr
-                self._ws_conn.response.create(**ws_kwargs)
-            return _SyncWebSocketTurnStream(self, self._ws_conn)
+                reused = False
+                self._reconnect_ws_sync_locked(ws_kwargs)
+            return _SyncWebSocketTurnStream(self, self._ws_conn, ws_kwargs=ws_kwargs, reused=reused)
         except BaseException:
             self._close_ws_sync_locked()
             self._ws_lock.release()
@@ -3317,7 +3371,8 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         self._ws_lock = threading.RLock()
         self._ws_manager: Any = None
         self._ws_conn: Any = None
-        self._async_ws_locks: dict[int, Any] = {}
+        self._retired_ws: list[tuple[Any, Any]] = []
+        self._async_ws_lock: Any = None
         self._async_ws_loop_id: int | None = None
         self._cursor_lock = threading.RLock()
         self._previous_response_id: str | None = None
@@ -3332,17 +3387,23 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         import asyncio  # noqa: PLC0415
 
         loop_id = id(asyncio.get_running_loop())
-        lock = self._async_ws_locks.get(loop_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._async_ws_locks[loop_id] = lock
-        return loop_id, lock
+        if self._async_ws_lock is None or self._async_ws_loop_id != loop_id:
+            self._async_ws_lock = asyncio.Lock()
+            self._async_ws_loop_id = loop_id
+        return loop_id, self._async_ws_lock
 
-    async def _close_ws_async_locked(self) -> None:
-        mgr, conn = self._ws_manager, self._ws_conn
-        self._ws_manager = None
-        self._ws_conn = None
-        self._async_ws_loop_id = None
+    def reset_conversation(self) -> None:
+        with self._cursor_lock:
+            self._clear_responses_cursor_locked()
+        with self._ws_lock:
+            if self._ws_manager is not None or self._ws_conn is not None:
+                self._retired_ws.append((self._ws_manager, self._ws_conn))
+                self._ws_manager = None
+                self._ws_conn = None
+        self._conversation_input = None
+
+    @staticmethod
+    async def _close_async_ws_pair(mgr: Any, conn: Any) -> None:
         if mgr is not None:
             aexit: Any = getattr(mgr, "__aexit__", None)
             if callable(aexit):
@@ -3354,7 +3415,7 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
                     pass
                 return
         if conn is not None:
-            aclose = getattr(conn, "close", None)
+            aclose: Any = getattr(conn, "close", None)
             if callable(aclose):
                 try:
                     res = aclose()
@@ -3363,14 +3424,40 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
                 except Exception:  # noqa: BLE001
                     pass
 
+    async def _drain_retired_ws_async(self) -> None:
+        with self._ws_lock:
+            retired = list(self._retired_ws)
+            self._retired_ws.clear()
+        for mgr, conn in retired:
+            await self._close_async_ws_pair(mgr, conn)
+
+    async def _close_ws_async_locked(self) -> None:
+        with self._ws_lock:
+            mgr, conn = self._ws_manager, self._ws_conn
+            self._ws_manager = None
+            self._ws_conn = None
+        await self._close_async_ws_pair(mgr, conn)
+        await self._drain_retired_ws_async()
+
+    async def _reconnect_ws_async_locked(self, ws_kwargs: dict[str, Any], loop_id: int) -> Any:
+        await self._close_ws_async_locked()
+        mgr = self._request_client().responses.connect()
+        self._ws_conn = await mgr.__aenter__()
+        self._ws_manager = mgr
+        self._async_ws_loop_id = loop_id
+        await self._ws_conn.response.create(**ws_kwargs)
+        return self._ws_conn
+
     async def _open_responses_stream_async(self, kwargs: dict[str, Any]) -> Any:
         if self._transport != "websocket":
             return await self._request_client().responses.create(**kwargs)
         ws_kwargs = {k: v for k, v in kwargs.items() if k != "stream"}
+        prev_loop_id = self._async_ws_loop_id
         loop_id, lock = self._get_async_ws_lock()
         await lock.acquire()
         try:
-            if self._ws_conn is not None and self._async_ws_loop_id != loop_id:
+            await self._drain_retired_ws_async()
+            if self._ws_conn is not None and prev_loop_id != loop_id:
                 await self._close_ws_async_locked()
             reused = self._ws_conn is not None
             if self._ws_conn is None:
@@ -3381,15 +3468,19 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
             try:
                 await self._ws_conn.response.create(**ws_kwargs)
             except Exception:
-                await self._close_ws_async_locked()
                 if not reused:
+                    await self._close_ws_async_locked()
                     raise
-                mgr = self._request_client().responses.connect()
-                self._ws_conn = await mgr.__aenter__()
-                self._ws_manager = mgr
-                self._async_ws_loop_id = loop_id
-                await self._ws_conn.response.create(**ws_kwargs)
-            return _AsyncWebSocketTurnStream(self, self._ws_conn, lock)
+                reused = False
+                await self._reconnect_ws_async_locked(ws_kwargs, loop_id)
+            return _AsyncWebSocketTurnStream(
+                self,
+                self._ws_conn,
+                lock,
+                ws_kwargs=ws_kwargs,
+                reused=reused,
+                loop_id=loop_id,
+            )
         except BaseException:
             await self._close_ws_async_locked()
             lock.release()

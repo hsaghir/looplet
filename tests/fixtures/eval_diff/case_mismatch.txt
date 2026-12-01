@@ -1,0 +1,15 @@
+Eval run diff
+Status: INCOMPATIBLE (valid=false, before=pass, after=pass, exit_code=2)
+Policy: threshold=0.50 (each side assessed against its own recorded grader inventory)
+Scope: outcome diff only; inspect cartridge/source diff separately. Differences do not imply promotion or equivalence.
+
+Summary:
+  before: state=pass valid=true cases=2 graders=2 inventory=present
+  after:  state=pass valid=true cases=2 graders=2 inventory=present
+
+Case mismatch:
+  only in before: case_beta
+  only in after:  case_gamma
+
+Integrity / validity failures:
+  ! case sets do not match between before and after runs

@@ -290,7 +290,7 @@ Do not upload unreviewed traces to a public issue.
 | Re-grade an observed product outcome                       | Persisted eval run                             |
 | Review one step in a pull request                          | `steps/step_NN.json`                           |
 | Resume an interrupted logical task                         | Checkpoint directory                           |
-| Compare prompt or model quality                            | Fresh sampled runs plus persisted eval records |
+| Compare prompt or model quality                            | Fresh sampled runs plus persisted eval records (`looplet eval diff` / `diff_eval_runs()`) |
 
 Read [capture and replay](provenance.md) for execution semantics,
 [behavioral evals](evals.md) for graders and cases, and

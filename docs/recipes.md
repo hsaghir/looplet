@@ -64,7 +64,52 @@ and still produces a plain `ToolSpec` you can inspect or mutate.
 ```python
 from looplet.backends import AnthropicBackend
 
-llm = AnthropicBackend(api_key="sk-ant-...", model="claude-sonnet-4-latest")
+llm = AnthropicBackend(api_key="sk-ant-...", model="claude-sonnet-4-6")
+```
+
+## Gemini (`google-genai`)
+
+Install the optional extra (`pip install "looplet[gemini]"`). Core `looplet` never imports `google-genai` unless you use `GeminiBackend` or `AsyncGeminiBackend`.
+
+```python
+from looplet import GeminiBackend, AsyncGeminiBackend
+
+# Constructor api_key takes precedence over GEMINI_API_KEY, then GOOGLE_API_KEY.
+llm = GeminiBackend.from_env(model="gemini-2.5-flash")
+
+# Vertex AI is supported by passing an explicitly configured google.genai.Client:
+# from google import genai
+# vertex_client = genai.Client(vertexai=True, project="my-project", location="us-central1")
+# llm = GeminiBackend(client=vertex_client, model="gemini-2.5-flash")
+```
+
+- Precedence: explicit `api_key=...` constructor argument overrides `GEMINI_API_KEY`, which overrides `GOOGLE_API_KEY`.
+- `cache_breakpoints` is accepted for adapter signature parity and acts as an intentional no-op on Gemini backends.
+- Manually verified target model: `gemini-2.5-flash` (verified 2026-11-29; individual models and regions remain provider-governed).
+
+## Multimodal images across backends
+
+All provider backends (`OpenAIBackend`, `OpenAIResponsesBackend`, `AnthropicBackend`, `GeminiBackend`, and their streaming/async variants) accept `images=` (data URLs or HTTP(S) URLs) uniformly:
+
+```python
+text = llm.generate(
+    "Describe the chart in one sentence.",
+    images=["data:image/png;base64,..."],
+)
+```
+
+## OpenAI Responses WebSocket transport
+
+Opt into a persistent WebSocket session (`client.responses.connect()`) on `OpenAIResponsesBackend` or `AsyncOpenAIResponsesBackend` when targeting endpoints that support `/v1/responses` over WebSocket:
+
+```python
+from looplet import OpenAIResponsesBackend
+
+llm = OpenAIResponsesBackend(model="gpt-5.4", transport="websocket")
+try:
+    reply = llm.generate("Summarize the status.")
+finally:
+    llm.close()
 ```
 
 ## OpenTelemetry

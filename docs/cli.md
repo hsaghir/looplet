@@ -628,6 +628,18 @@ Listings preview `task.description`, then `task.goal`, then case notes.
 Cases are JSON source data. Keep agent-visible task input under `task` and
 protected expectations in the top-level `expected` object.
 
+### Compare persisted eval runs
+
+```bash
+looplet eval diff eval-runs/before/ eval-runs/after/
+looplet eval diff eval-runs/before/ eval-runs/after/ --all --threshold 0.5
+looplet eval diff eval-runs/before/ eval-runs/after/ --json
+```
+
+`looplet eval diff` compares two persisted eval-run directories (single-case or batch) without re-running agents, collectors, or graders. Output is plain, deterministic, PR-comment-friendly, and redaction-preserving: task inputs, expected values, session logs, prompts/responses, collected artifact values, and raw diagnostic payloads are never printed.
+
+Exit codes: `0` when both sides are valid with intact required graders and `after` passes; `1` when both sides are valid and `after` fails; `2` on malformed/incomplete inputs, case mismatches, legacy missing inventories, collector/grader integrity errors, or removed/downgraded required graders. See [Compare persisted eval runs](evals.md#compare-persisted-eval-runs).
+
 ## Work with skill bundles
 
 Use this section only when an existing integration needs a packaged Python factory or skill entrypoint.

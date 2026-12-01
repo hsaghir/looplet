@@ -871,3 +871,51 @@ Python hosts use `save_eval_run()` or `run_cartridge_evals(..., output_dir=...)`
 Preserve the saved run's `artifact.json` descriptor. The JSON report intentionally omits task data,
 expected data, prompts, responses, and artifact values.
 Grader-authored explanations and details remain report content; graders must not disclose protected data there.
+
+## Compare persisted eval runs
+
+Use `looplet eval diff` (or `diff_eval_runs()` in Python) to compare two persisted eval runs (either two single-case directories or two batch directories written by `looplet eval run --out`):
+
+```bash
+looplet eval diff eval-runs/before/ eval-runs/after/
+looplet eval diff eval-runs/before/ eval-runs/after/ --threshold 0.7 --all
+looplet eval diff eval-runs/before/ eval-runs/after/ --json
+```
+
+```python
+from looplet import diff_eval_runs
+
+diff = diff_eval_runs("eval-runs/before", "eval-runs/after", threshold=0.5)
+print(diff.format_text())
+```
+
+### Source diff versus outcome diff
+
+- `looplet diff <cartridge_a> <cartridge_b>` compares **harness source files** (prompts, tools, config, hooks).
+- `looplet eval diff <before> <after>` compares **observed persisted eval outcomes** without re-running agents, collectors, or graders.
+
+Differences reported by `eval diff` do not imply promotion or equivalence, and a changed tool sequence alone is never treated as a quality regression.
+
+### What is compared and redacted
+
+- Each side is loaded through `load_eval_run()` and assessed independently against its own frozen `eval_grader_manifest` through `EvalReport.from_records(version=2)`. Two intentionally different grader inventories are never merged into one assessment.
+- Compared fields (deterministic sorted order, unchanged cases and graders suppressed unless `--all` is passed):
+  - stop reason;
+  - collected artifact **keys only** (never artifact values);
+  - grader outcomes, required status, scores, and non-error labels;
+  - added, removed, promoted, or downgraded graders;
+  - collector and grader failure states rendered strictly as bounded safe categories (`collector_error`, `grader_error`).
+- Task inputs, `expected` oracle values, session logs, recorded prompts/responses, collected artifact values, and raw grader/collector diagnostic strings (`explanation`, `details`) are never emitted in text or JSON output.
+
+### Supported saved-run versions and legacy policy
+
+- Saved `eval_run` v1 directories and legacy v0 directories are loaded through `load_eval_run()`, honoring the saved-artifact compatibility policy (unknown schemas, unsupported versions, pending write markers, missing components, and malformed JSON fail closed).
+- Legacy records that lack a recorded `eval_grader_manifest` fail closed as `invalid` (`exit_code=2`). Looplet never infers historical marks or requiredness from grader names or current code.
+
+### Exit codes
+
+| Exit code | Status | Meaning |
+| --- | --- | --- |
+| `0` | `unchanged` or `changed` | Both sides are valid with matching cases, intact required graders, and `after` passed at the selected threshold. |
+| `1` | `unchanged` or `changed` | Both sides are valid with matching cases and intact required graders, and `after` failed at the selected threshold. |
+| `2` | `invalid` or `incompatible` | Malformed or incomplete input, unsupported artifact version/kind, mixed single/batch shapes, case mismatch, duplicate case IDs, missing/inconsistent grader inventory, collector/grader integrity errors, or removed/downgraded required graders. |

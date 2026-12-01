@@ -1,0 +1,14 @@
+Eval run diff
+Status: CHANGED (valid=true, before=fail, after=pass, exit_code=0)
+Policy: threshold=0.50 (each side assessed against its own recorded grader inventory)
+Scope: outcome diff only; inspect cartridge/source diff separately. Differences do not imply promotion or equivalence.
+
+Summary:
+  before: state=fail valid=true cases=1 graders=2 inventory=present
+  after:  state=pass valid=true cases=1 graders=2 inventory=present
+
+Cases:
+  case case_alpha:
+    graders:
+      ~ eval_tests [required]: explicit_fail (score=0.00, label=fail) -> pass (score=1.00, label=pass)
+    (1 unchanged grader(s) suppressed)

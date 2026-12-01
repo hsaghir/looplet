@@ -93,6 +93,7 @@ from looplet.backend_contract import fast_clone
 if TYPE_CHECKING:
     from argparse import Namespace
 
+    from looplet.eval_diff import EvalRunDiff, diff_eval_runs
     from looplet.session import SessionLog
     from looplet.types import AgentState, LLMBackend
 
@@ -123,6 +124,8 @@ __all__ = [
     "load_evals",
     "load_cartridge_evals",
     "EvalRunRecord",
+    "EvalRunDiff",
+    "diff_eval_runs",
     "save_eval_run",
     "load_eval_run",
     "seed_case_workspace",
@@ -3715,14 +3718,19 @@ def eval_cli(args: list[str] | None = None) -> int:
         return _cases_cli(raw[1:])
     if raw and raw[0] == "run":
         return _run_cartridge_cli(raw[1:])
+    if raw and raw[0] == "diff":
+        from looplet.eval_diff import eval_diff_cli
+
+        return eval_diff_cli(raw[1:])
 
     parser = argparse.ArgumentParser(
         prog="looplet eval",
         description=(
-            "Define, check, and run evals.\n\n"
+            "Define, check, run, and diff evals.\n\n"
             "Start with `looplet eval init evals/`, then `looplet eval check evals/`.\n"
             "Run Python agents with `looplet eval run --factory my_agent:build "
             "--evals my_agent.py --cases cases/`.\n"
+            "Compare saved eval runs with `looplet eval diff <before> <after>`.\n"
             "Pass a traces directory below to grade saved agent trajectories."
         ),
         epilog=(
@@ -3731,10 +3739,11 @@ def eval_cli(args: list[str] | None = None) -> int:
             "  check [path]             validate trusted eval definitions\n"
             "  run --factory REF       evaluate a Python factory with --evals and --cases\n"
             "  run <cartridge>          run a cartridge against its shipped eval cases\n"
+            "  diff <before> <after>    compare two persisted eval runs (outcome diff)\n"
             "  cases ls <path>          list eval cases (one line per case)\n"
             "  cases show <path>        show a single case in full\n"
             "\n"
-            "Run `looplet eval run -h` / `looplet eval cases -h` for their flags."
+            "Run `looplet eval run -h` / `looplet eval diff -h` / `looplet eval cases -h` for their flags."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -4338,3 +4347,11 @@ def _cases_cli(args: list[str]) -> int:
 
     print(json.dumps(selected.to_dict(), indent=2, sort_keys=True))
     return 0
+
+
+def __getattr__(name: str) -> Any:
+    if name in {"EvalRunDiff", "diff_eval_runs"}:
+        from looplet import eval_diff
+
+        return getattr(eval_diff, name)
+    raise AttributeError(f"module 'looplet.evals' has no attribute {name!r}")

@@ -137,6 +137,7 @@ It does not prove that the answer is correct.
 Use a collector to read the files or records that the agent produced.
 Use a grader to compare that evidence with the expected result.
 Required graders can fail a test or a continuous integration check.
+Compare two persisted eval runs with `looplet eval diff before/ after/` (or `diff_eval_runs()`).
 
 Run the regression example after installation:
 

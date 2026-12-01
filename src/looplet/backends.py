@@ -56,13 +56,14 @@ import logging
 import os
 import threading
 from contextvars import ContextVar
-from typing import Any, AsyncGenerator, Callable, Generator
+from typing import Any, AsyncGenerator, Callable, Generator, Sequence
 
 from looplet.backend_contract import (
     BackendRequestPolicy,
     TerminalLLMError,
     _record_request_capture,
     _record_response_capture,
+    fast_clone,
     json_snapshot,
     single_model_request_active,
 )
@@ -586,15 +587,50 @@ def _finalize_translated_messages(
     return out
 
 
+def _attach_prompt_images(
+    messages: list[dict[str, Any]],
+    images: Sequence[str] | None,
+    *,
+    native_blocks: bool,
+) -> list[dict[str, Any]]:
+    if not images:
+        return messages
+    img_blocks = [
+        _to_anthropic_image_block({"url": img})
+        if native_blocks
+        else {"type": "image_url", "image_url": {"url": _resolve_image_url({"url": img})}}
+        for img in images
+    ]
+    if messages and messages[-1].get("role") == "user":
+        content = messages[-1].get("content", "")
+        if isinstance(content, str):
+            parts: list[dict[str, Any]] = [{"type": "text", "text": content}] if content else []
+        elif isinstance(content, list):
+            parts = list(content)
+        else:
+            parts = [{"type": "text", "text": str(content)}]
+        parts.extend(img_blocks)
+        messages[-1] = {**messages[-1], "content": parts}
+    else:
+        messages.append({"role": "user", "content": img_blocks})
+    return messages
+
+
 def _conversation_messages(
-    backend: Any, prompt: str, *, native_blocks: bool
+    backend: Any,
+    prompt: str,
+    *,
+    native_blocks: bool,
+    images: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     snapshot = getattr(backend, "_conversation_input", None)
     if snapshot is None:
-        return [{"role": "user", "content": prompt}]
+        return _attach_prompt_images(
+            [{"role": "user", "content": prompt}], images, native_blocks=native_blocks
+        )
     cached = getattr(backend, "_translated_conversation_messages", None)
     if cached is not None and getattr(backend, "_translated_native_blocks", None) is native_blocks:
-        return json_snapshot(cached)
+        return _attach_prompt_images(fast_clone(cached), images, native_blocks=native_blocks)
     messages: list[dict[str, Any]] = [{"role": "user", "content": snapshot["prompt"]}]
     pending: set[str] = set()
     _translate_conversation_slice(
@@ -607,11 +643,12 @@ def _conversation_messages(
         raise TerminalLLMError(
             "Provider tool calls lack results", termination_reason="unsupported_context"
         )
-    return _finalize_translated_messages(
+    finalized = _finalize_translated_messages(
         messages,
         turn_update=snapshot.get("turn_update"),
         native_blocks=native_blocks,
     )
+    return _attach_prompt_images(finalized, images, native_blocks=native_blocks)
 
 
 _CALL_ATTR_UNSET = object()
@@ -965,12 +1002,13 @@ class OpenAIBackend(_ConversationBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
     ) -> str:
-        messages: list[dict[str, str]] = []
+        messages: list[dict[str, Any]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
-        messages.extend(_conversation_messages(self, prompt, native_blocks=False))
+        messages.extend(_conversation_messages(self, prompt, native_blocks=False, images=images))
 
         kwargs: dict[str, Any] = {
             "model": self._model,
@@ -996,6 +1034,7 @@ class OpenAIBackend(_ConversationBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Native tool calling via OpenAI ``tools`` parameter.
@@ -1003,10 +1042,10 @@ class OpenAIBackend(_ConversationBackend):
         Returns Anthropic-normalised content blocks so the loop can use
         ``parse_native_tool_use`` uniformly regardless of provider.
         """
-        messages: list[dict[str, str]] = []
+        messages: list[dict[str, Any]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
-        messages.extend(_conversation_messages(self, prompt, native_blocks=False))
+        messages.extend(_conversation_messages(self, prompt, native_blocks=False, images=images))
 
         kwargs: dict[str, Any] = {
             "model": self._model,
@@ -1063,12 +1102,13 @@ class OpenAIStreamingBackend(OpenAIBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
     ) -> Generator[str, None, None]:
         """Yield text chunks as they arrive from the API."""
         messages: list[dict[str, Any]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
-        messages.extend(_conversation_messages(self, prompt, native_blocks=False))
+        messages.extend(_conversation_messages(self, prompt, native_blocks=False, images=images))
 
         kwargs: dict[str, Any] = {
             "model": self._model,
@@ -1123,6 +1163,7 @@ class OpenAIStreamingBackend(OpenAIBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
@@ -1134,7 +1175,7 @@ class OpenAIStreamingBackend(OpenAIBackend):
         messages: list[dict[str, Any]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
-        messages.extend(_conversation_messages(self, prompt, native_blocks=False))
+        messages.extend(_conversation_messages(self, prompt, native_blocks=False, images=images))
 
         kwargs: dict[str, Any] = {
             "model": self._model,
@@ -1188,6 +1229,7 @@ class OpenAIStreamingBackend(OpenAIBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
@@ -1199,6 +1241,7 @@ class OpenAIStreamingBackend(OpenAIBackend):
                 max_tokens=max_tokens,
                 system_prompt=system_prompt,
                 temperature=temperature,
+                images=images,
                 cache_breakpoints=cache_breakpoints,
                 on_chunk=on_chunk,
                 on_tool_call=on_tool_call,
@@ -1209,6 +1252,7 @@ class OpenAIStreamingBackend(OpenAIBackend):
             max_tokens=max_tokens,
             system_prompt=system_prompt,
             temperature=temperature,
+            images=images,
             cache_breakpoints=cache_breakpoints,
         )
 
@@ -1481,11 +1525,12 @@ class AnthropicBackend(_ConversationBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
     ) -> str:
         kwargs: dict[str, Any] = {
             "model": self._model,
-            "messages": _conversation_messages(self, prompt, native_blocks=True),
+            "messages": _conversation_messages(self, prompt, native_blocks=True, images=images),
             "max_tokens": _resolve_max_tokens(max_tokens, self._default_max_tokens) or 4096,
             "temperature": temperature,
         }
@@ -1513,12 +1558,13 @@ class AnthropicBackend(_ConversationBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Native tool calling via Anthropic ``tools`` parameter."""
         kwargs: dict[str, Any] = {
             "model": self._model,
-            "messages": _conversation_messages(self, prompt, native_blocks=True),
+            "messages": _conversation_messages(self, prompt, native_blocks=True, images=images),
             "max_tokens": _resolve_max_tokens(max_tokens, self._default_max_tokens) or 4096,
             "temperature": temperature,
             "tools": tools,
@@ -1555,13 +1601,14 @@ class AnthropicStreamingBackend(AnthropicBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[dict[str, Any]]:
         kwargs: dict[str, Any] = {
             "model": self._model,
-            "messages": _conversation_messages(self, prompt, native_blocks=True),
+            "messages": _conversation_messages(self, prompt, native_blocks=True, images=images),
             "max_tokens": _resolve_max_tokens(max_tokens, self._default_max_tokens) or 4096,
             "temperature": temperature,
             "tools": tools,
@@ -1649,6 +1696,7 @@ class AnthropicStreamingBackend(AnthropicBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
@@ -1662,6 +1710,7 @@ class AnthropicStreamingBackend(AnthropicBackend):
                 max_tokens=max_tokens,
                 system_prompt=system_prompt,
                 temperature=temperature,
+                images=images,
                 cache_breakpoints=cache_breakpoints,
                 on_chunk=on_chunk,
                 on_tool_call=on_tool_call,
@@ -1672,6 +1721,7 @@ class AnthropicStreamingBackend(AnthropicBackend):
             max_tokens=max_tokens,
             system_prompt=system_prompt,
             temperature=temperature,
+            images=images,
             cache_breakpoints=cache_breakpoints,
         )
 
@@ -1682,11 +1732,12 @@ class AnthropicStreamingBackend(AnthropicBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
     ) -> Generator[str, None, None]:
         """Yield text chunks as they arrive from the API."""
         kwargs: dict[str, Any] = {
             "model": self._model,
-            "messages": _conversation_messages(self, prompt, native_blocks=True),
+            "messages": _conversation_messages(self, prompt, native_blocks=True, images=images),
             "max_tokens": _resolve_max_tokens(max_tokens, self._default_max_tokens) or 4096,
             "temperature": temperature,
         }
@@ -1793,12 +1844,13 @@ class AsyncOpenAIBackend(_ConversationBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
     ) -> str:
-        messages: list[dict[str, str]] = []
+        messages: list[dict[str, Any]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
-        messages.extend(_conversation_messages(self, prompt, native_blocks=False))
+        messages.extend(_conversation_messages(self, prompt, native_blocks=False, images=images))
 
         kwargs: dict[str, Any] = {
             "model": self._model,
@@ -1824,13 +1876,14 @@ class AsyncOpenAIBackend(_ConversationBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Async native tool calling via OpenAI ``tools`` parameter."""
-        messages: list[dict[str, str]] = []
+        messages: list[dict[str, Any]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
-        messages.extend(_conversation_messages(self, prompt, native_blocks=False))
+        messages.extend(_conversation_messages(self, prompt, native_blocks=False, images=images))
 
         kwargs: dict[str, Any] = {
             "model": self._model,
@@ -1857,12 +1910,13 @@ class AsyncOpenAIBackend(_ConversationBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
     ) -> AsyncGenerator[str, None]:
         """Yield text chunks asynchronously."""
         messages: list[dict[str, Any]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
-        messages.extend(_conversation_messages(self, prompt, native_blocks=False))
+        messages.extend(_conversation_messages(self, prompt, native_blocks=False, images=images))
 
         kwargs: dict[str, Any] = {
             "model": self._model,
@@ -1923,6 +1977,7 @@ class AsyncOpenAIStreamingBackend(AsyncOpenAIBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
@@ -1934,7 +1989,7 @@ class AsyncOpenAIStreamingBackend(AsyncOpenAIBackend):
         messages: list[dict[str, Any]] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
-        messages.extend(_conversation_messages(self, prompt, native_blocks=False))
+        messages.extend(_conversation_messages(self, prompt, native_blocks=False, images=images))
 
         kwargs: dict[str, Any] = {
             "model": self._model,
@@ -1988,6 +2043,7 @@ class AsyncOpenAIStreamingBackend(AsyncOpenAIBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
@@ -1999,6 +2055,7 @@ class AsyncOpenAIStreamingBackend(AsyncOpenAIBackend):
                 max_tokens=max_tokens,
                 system_prompt=system_prompt,
                 temperature=temperature,
+                images=images,
                 cache_breakpoints=cache_breakpoints,
                 on_chunk=on_chunk,
                 on_tool_call=on_tool_call,
@@ -2009,6 +2066,7 @@ class AsyncOpenAIStreamingBackend(AsyncOpenAIBackend):
             max_tokens=max_tokens,
             system_prompt=system_prompt,
             temperature=temperature,
+            images=images,
             cache_breakpoints=cache_breakpoints,
         )
 
@@ -2649,7 +2707,7 @@ class OpenAIResponsesBackend(_ConversationBackend):
         max_tokens: int | None,
         system_prompt: str,
         temperature: float | None,
-        images: list[str] | None = None,
+        images: Sequence[str] | None = None,
         stateless: bool = False,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         snapshot = getattr(self, "_conversation_input", None)
@@ -2799,7 +2857,7 @@ class OpenAIResponsesBackend(_ConversationBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
-        images: list[str] | None = None,
+        images: Sequence[str] | None = None,
     ) -> str:
         kwargs, cursor_state = self._build_responses_kwargs(
             prompt,
@@ -2839,7 +2897,7 @@ class OpenAIResponsesBackend(_ConversationBackend):
         max_tokens: int | None = None,
         system_prompt: str = "",
         temperature: float | None = None,
-        images: list[str] | None = None,
+        images: Sequence[str] | None = None,
     ) -> Generator[str, None, None]:
         """Yield text deltas as they arrive from the Responses API."""
         kwargs, cursor_state = self._build_responses_kwargs(
@@ -2926,7 +2984,7 @@ class OpenAIResponsesBackend(_ConversationBackend):
         max_tokens: int | None = None,
         system_prompt: str = "",
         temperature: float | None = None,
-        images: list[str] | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
@@ -3005,7 +3063,7 @@ class OpenAIResponsesBackend(_ConversationBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
-        images: list[str] | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
@@ -3103,7 +3161,7 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
-        images: list[str] | None = None,
+        images: Sequence[str] | None = None,
     ) -> str:
         kwargs, cursor_state = self._build_responses_kwargs(
             prompt,
@@ -3143,7 +3201,7 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         max_tokens: int | None = None,
         system_prompt: str = "",
         temperature: float | None = None,
-        images: list[str] | None = None,
+        images: Sequence[str] | None = None,
     ) -> AsyncGenerator[str, None]:
         """Yield text deltas asynchronously from the Responses API."""
         kwargs, cursor_state = self._build_responses_kwargs(
@@ -3219,7 +3277,7 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         max_tokens: int | None = None,
         system_prompt: str = "",
         temperature: float | None = None,
-        images: list[str] | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
@@ -3292,7 +3350,7 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
-        images: list[str] | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
@@ -3377,11 +3435,12 @@ class AsyncAnthropicBackend(_ConversationBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
     ) -> str:
         kwargs: dict[str, Any] = {
             "model": self._model,
-            "messages": _conversation_messages(self, prompt, native_blocks=True),
+            "messages": _conversation_messages(self, prompt, native_blocks=True, images=images),
             "max_tokens": _resolve_max_tokens(max_tokens, self._default_max_tokens) or 4096,
             "temperature": temperature,
         }
@@ -3408,6 +3467,7 @@ class AsyncAnthropicBackend(_ConversationBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
@@ -3424,13 +3484,14 @@ class AsyncAnthropicBackend(_ConversationBackend):
                 max_tokens=max_tokens,
                 system_prompt=system_prompt,
                 temperature=temperature,
+                images=images,
                 cache_breakpoints=cache_breakpoints,
                 on_chunk=on_chunk,
                 on_tool_call=on_tool_call,
             )
         kwargs: dict[str, Any] = {
             "model": self._model,
-            "messages": _conversation_messages(self, prompt, native_blocks=True),
+            "messages": _conversation_messages(self, prompt, native_blocks=True, images=images),
             "max_tokens": _resolve_max_tokens(max_tokens, self._default_max_tokens) or 4096,
             "temperature": temperature,
             "tools": tools,
@@ -3454,13 +3515,14 @@ class AsyncAnthropicBackend(_ConversationBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
         cache_breakpoints: list[Any] | None = None,
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[dict[str, Any]]:
         kwargs: dict[str, Any] = {
             "model": self._model,
-            "messages": _conversation_messages(self, prompt, native_blocks=True),
+            "messages": _conversation_messages(self, prompt, native_blocks=True, images=images),
             "max_tokens": _resolve_max_tokens(max_tokens, self._default_max_tokens) or 4096,
             "temperature": temperature,
             "tools": tools,
@@ -3551,11 +3613,12 @@ class AsyncAnthropicBackend(_ConversationBackend):
         max_tokens: int = 2000,
         system_prompt: str = "",
         temperature: float | None = None,
+        images: Sequence[str] | None = None,
     ) -> AsyncGenerator[str, None]:
         """Yield text chunks asynchronously."""
         kwargs: dict[str, Any] = {
             "model": self._model,
-            "messages": _conversation_messages(self, prompt, native_blocks=True),
+            "messages": _conversation_messages(self, prompt, native_blocks=True, images=images),
             "max_tokens": _resolve_max_tokens(max_tokens, self._default_max_tokens) or 4096,
             "temperature": temperature,
         }

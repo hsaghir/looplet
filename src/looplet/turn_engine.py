@@ -2153,8 +2153,9 @@ def run_turn_machine(
         resume_loop_state=resume_loop_state,
         replaying=replaying,
     )
-    if initial_images and not any(
-        m.metadata.get("kind") == "initial_images" for m in active_conv.messages
+    if initial_images and (
+        not resumed
+        or not any(m.metadata.get("kind") == "initial_images" for m in active_conv.messages)
     ):
         active_conv.append(
             Message(

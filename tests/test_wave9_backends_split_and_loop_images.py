@@ -519,3 +519,32 @@ def test_loop_images_checkpoint_resume_does_not_duplicate(tmp_path: Path) -> Non
     img_msgs_2 = [m for m in conv2.messages if m.metadata.get("kind") == "initial_images"]
     assert len(img_msgs_2) == 1
     assert looplet.composable_loop is composable_loop
+
+
+def test_loop_images_reused_conversation_appends_new_images() -> None:
+    tools = tools_from([], include_done=True, done_parameters={"answer": "Answer"})
+    conv = Conversation()
+    uri_two = "https://example.com/second.png"
+
+    llm1 = MockLLMBackend(responses=['{"tool": "done", "args": {"answer": "first"}}'])
+    run_result(
+        llm1,
+        task="First image",
+        tools=tools,
+        conversation=conv,
+        config=LoopConfig(max_steps=2),
+        images=[SAMPLE_DATA_URI],
+    )
+    llm2 = MockLLMBackend(responses=['{"tool": "done", "args": {"answer": "second"}}'])
+    run_result(
+        llm2,
+        task="Second image",
+        tools=tools,
+        conversation=conv,
+        config=LoopConfig(max_steps=2),
+        images=[uri_two],
+    )
+    img_msgs = [m for m in conv.messages if m.metadata.get("kind") == "initial_images"]
+    assert len(img_msgs) == 2
+    assert img_msgs[0].blocks[0].data["url"] == SAMPLE_DATA_URI
+    assert img_msgs[1].blocks[0].data["url"] == uri_two

@@ -51,12 +51,13 @@ Typical usage::
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import logging
 import os
 import threading
 from contextvars import ContextVar
-from typing import Any, AsyncGenerator, Callable, Generator, Sequence
+from typing import Any, AsyncGenerator, Callable, Generator, Literal, Sequence
 
 from looplet.backend_contract import (
     BackendRequestPolicy,
@@ -2324,6 +2325,7 @@ def _is_lost_previous_response_error(exc: BaseException) -> bool:
     text = str(exc).lower()
     return (
         "unknown previous_response_id" in text
+        or "previous_response_not_found" in text
         or ("previous_response_id" in text and ("not found" in text or "404" in text))
         or ("no tool call found" in text and "output" in text)
     )
@@ -2479,8 +2481,7 @@ class _ResponsesStreamAssembler:
                 raise RuntimeError(str(msg))
             return None
         if etype in {"response.error", "error"}:
-            msg = _event_field(event, "message") or "Responses stream error"
-            raise RuntimeError(str(msg))
+            raise RuntimeError(_responses_error_message(event))
         return None
 
     def _accumulated_blocks(self) -> list[dict[str, Any]]:
@@ -2583,13 +2584,103 @@ async def _consume_responses_stream_async(
     return blocks, stop_reason, final_response, assembler.has_emitted
 
 
+_WS_TERMINAL_EVENTS = frozenset(
+    {"response.completed", "response.incomplete", "response.failed", "response.error", "error"}
+)
+
+
+def _responses_error_message(event: Any) -> str:
+    err = _event_field(event, "error")
+    msg = _event_field(err, "message") or _event_field(event, "message")
+    code = _event_field(err, "code") or _event_field(event, "code")
+    if msg and code and str(code) not in str(msg):
+        return f"{code}: {msg}"
+    return str(msg or code or "Responses stream error")
+
+
+class _SyncWebSocketTurnStream:
+    """Turn-scoped iterator over a pooled sync Responses WebSocket connection.
+
+    Keeps the underlying WebSocket open for reuse when a turn reaches a clean
+    terminal event, and closes it if interrupted mid-turn or errored.
+    """
+
+    def __init__(self, backend: "OpenAIResponsesBackend", conn: Any) -> None:
+        self._backend = backend
+        self._conn = conn
+        self._iter = iter(conn)
+        self._done = False
+        self._clean_boundary = False
+        self._closed = False
+
+    def __iter__(self) -> "_SyncWebSocketTurnStream":
+        return self
+
+    def __next__(self) -> Any:
+        if self._done or self._closed:
+            raise StopIteration
+        event = next(self._iter)
+        etype = _event_field(event, "type")
+        if etype in _WS_TERMINAL_EVENTS:
+            self._done = True
+            self._clean_boundary = etype in {"response.completed", "response.incomplete"}
+        return event
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if not self._clean_boundary:
+                self._backend._close_ws_sync_locked()
+        finally:
+            self._backend._ws_lock.release()
+
+
+class _AsyncWebSocketTurnStream:
+    """Turn-scoped async iterator over a pooled async Responses WebSocket connection."""
+
+    def __init__(self, backend: "AsyncOpenAIResponsesBackend", conn: Any, lock: Any) -> None:
+        self._backend = backend
+        self._conn = conn
+        self._lock = lock
+        self._aiter = conn.__aiter__()
+        self._done = False
+        self._clean_boundary = False
+        self._closed = False
+
+    def __aiter__(self) -> "_AsyncWebSocketTurnStream":
+        return self
+
+    async def __anext__(self) -> Any:
+        if self._done or self._closed:
+            raise StopAsyncIteration
+        event = await self._aiter.__anext__()
+        etype = _event_field(event, "type")
+        if etype in _WS_TERMINAL_EVENTS:
+            self._done = True
+            self._clean_boundary = etype in {"response.completed", "response.incomplete"}
+        return event
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if not self._clean_boundary:
+                await self._backend._close_ws_async_locked()
+        finally:
+            self._lock.release()
+
+
 class OpenAIResponsesBackend(_ConversationBackend):
     """Sync LLM backend for the OpenAI Responses API (``/v1/responses``).
 
     Supports stateful server-side chaining via ``previous_response_id``,
     automatic stateless transcript replay fallback on expired server state,
-    native function tool calling, token/tool streaming, and multimodal
-    ``input_image`` inputs.
+    native function tool calling, token/tool streaming, multimodal
+    ``input_image`` inputs, and optional persistent WebSocket transport
+    (``transport="websocket"``).
     """
 
     _provider = "openai"
@@ -2606,8 +2697,11 @@ class OpenAIResponsesBackend(_ConversationBackend):
         tool_choice: str = "auto",
         use_previous_response_id: bool = True,
         store: bool = True,
+        transport: Literal["http", "websocket"] = "http",
         request_options: dict[str, Any] | None = None,
     ) -> None:
+        if transport not in {"http", "websocket"}:
+            raise ValueError(f"Unsupported Responses transport: {transport!r}")
         self.configure_request_options(request_options)
         if client is None:
             from openai import OpenAI  # noqa: PLC0415
@@ -2624,6 +2718,10 @@ class OpenAIResponsesBackend(_ConversationBackend):
         self._tool_choice = tool_choice
         self._use_previous_response_id = use_previous_response_id
         self._store = store
+        self._transport: Literal["http", "websocket"] = transport
+        self._ws_lock = threading.RLock()
+        self._ws_manager: Any = None
+        self._ws_conn: Any = None
         self._cursor_lock = threading.RLock()
         self._previous_response_id: str | None = None
         self._synced_item_count: int = 0
@@ -2632,6 +2730,59 @@ class OpenAIResponsesBackend(_ConversationBackend):
         self._cached_resp_msgs: list[dict[str, Any]] = []
         self._cached_resp_items: list[dict[str, Any]] = []
         self.last_usage: dict[str, int] = {}
+
+    @property
+    def transport(self) -> Literal["http", "websocket"]:
+        return self._transport
+
+    def _close_ws_sync_locked(self) -> None:
+        mgr, conn = self._ws_manager, self._ws_conn
+        self._ws_manager = None
+        self._ws_conn = None
+        if mgr is not None:
+            try:
+                mgr.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
+        elif conn is not None:
+            close_fn = getattr(conn, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _open_responses_stream(self, kwargs: dict[str, Any]) -> Any:
+        if self._transport != "websocket":
+            return self._request_client().responses.create(**kwargs)
+        ws_kwargs = {k: v for k, v in kwargs.items() if k != "stream"}
+        self._ws_lock.acquire()
+        try:
+            reused = self._ws_conn is not None
+            if self._ws_conn is None:
+                mgr = self._request_client().responses.connect()
+                self._ws_conn = mgr.__enter__()
+                self._ws_manager = mgr
+            try:
+                self._ws_conn.response.create(**ws_kwargs)
+            except Exception:
+                self._close_ws_sync_locked()
+                if not reused:
+                    raise
+                mgr = self._request_client().responses.connect()
+                self._ws_conn = mgr.__enter__()
+                self._ws_manager = mgr
+                self._ws_conn.response.create(**ws_kwargs)
+            return _SyncWebSocketTurnStream(self, self._ws_conn)
+        except BaseException:
+            self._close_ws_sync_locked()
+            self._ws_lock.release()
+            raise
+
+    def close(self) -> Any:
+        with self._ws_lock:
+            self._close_ws_sync_locked()
+        return super().close()
 
     @property
     def previous_response_id(self) -> str | None:
@@ -2649,6 +2800,8 @@ class OpenAIResponsesBackend(_ConversationBackend):
     def reset_conversation(self) -> None:
         with self._cursor_lock:
             self._clear_responses_cursor_locked()
+        with self._ws_lock:
+            self._close_ws_sync_locked()
         self._conversation_input = None
 
     def _translate_responses_incremental(
@@ -2859,6 +3012,16 @@ class OpenAIResponsesBackend(_ConversationBackend):
         temperature: float | None = None,
         images: Sequence[str] | None = None,
     ) -> str:
+        if self._transport == "websocket":
+            return "".join(
+                self.stream(
+                    prompt,
+                    max_tokens=max_tokens,
+                    system_prompt=system_prompt,
+                    temperature=temperature,
+                    images=images,
+                )
+            )
         kwargs, cursor_state = self._build_responses_kwargs(
             prompt,
             tools=None,
@@ -2910,10 +3073,42 @@ class OpenAIResponsesBackend(_ConversationBackend):
         )
         kwargs["stream"] = True
         self._prepare_and_begin(kwargs)
+        chunks: list[str] = []
+        final_response: Any = None
+        stop_reason: str | None = None
+
+        def _iter_once(active_kwargs: dict[str, Any]) -> Generator[str, None, None]:
+            nonlocal final_response, stop_reason
+            stream_resp = self._open_responses_stream(active_kwargs)
+            try:
+                for event in stream_resp:
+                    etype = _event_field(event, "type")
+                    if etype == "response.output_text.delta":
+                        delta = _event_field(event, "delta")
+                        if isinstance(delta, str) and delta:
+                            chunks.append(delta)
+                            yield delta
+                    elif etype in {"response.completed", "response.incomplete", "response.failed"}:
+                        resp = _event_field(event, "response")
+                        if resp is not None:
+                            final_response = resp
+                        if etype == "response.incomplete":
+                            stop_reason = "incomplete"
+                        elif etype == "response.failed":
+                            err = _event_field(resp, "error")
+                            msg = _event_field(err, "message") or "Responses stream failed"
+                            raise RuntimeError(str(msg))
+                    elif etype in {"response.error", "error"}:
+                        raise RuntimeError(_responses_error_message(event))
+            finally:
+                close = getattr(stream_resp, "close", None)
+                if close is not None:
+                    close()
+
         try:
-            stream_resp = self._request_client().responses.create(**kwargs)
+            yield from _iter_once(kwargs)
         except Exception as exc:
-            if self._recover_lost_previous_response(kwargs, exc):
+            if not chunks and self._recover_lost_previous_response(kwargs, exc):
                 kwargs, cursor_state = self._build_responses_kwargs(
                     prompt,
                     tools=None,
@@ -2925,47 +3120,17 @@ class OpenAIResponsesBackend(_ConversationBackend):
                 )
                 kwargs["stream"] = True
                 self._prepare_and_begin(kwargs)
-                stream_resp = self._request_client().responses.create(**kwargs)
+                yield from _iter_once(kwargs)
             else:
                 raise
-        chunks: list[str] = []
-        final_response: Any = None
-        stop_reason: str | None = None
-        try:
-            for event in stream_resp:
-                etype = _event_field(event, "type")
-                if etype == "response.output_text.delta":
-                    delta = _event_field(event, "delta")
-                    if isinstance(delta, str) and delta:
-                        chunks.append(delta)
-                        yield delta
-                elif etype in {"response.completed", "response.incomplete", "response.failed"}:
-                    resp = _event_field(event, "response")
-                    if resp is not None:
-                        final_response = resp
-                    if etype == "response.incomplete":
-                        stop_reason = "incomplete"
-                    elif etype == "response.failed":
-                        err = _event_field(resp, "error")
-                        msg = _event_field(err, "message") or "Responses stream failed"
-                        raise RuntimeError(str(msg))
-                elif etype in {"response.error", "error"}:
-                    msg = _event_field(event, "message") or "Responses stream error"
-                    raise RuntimeError(str(msg))
-            if final_response is not None:
-                _capture_response(self, final_response)
-            elif stop_reason is not None:
-                self.last_stop_reason = stop_reason
-            else:
-                self.last_stop_reason = "stop"
-            text = "".join(chunks)
-            self._commit_responses_cursor(
-                cursor_state, _event_field(final_response, "id"), text=text
-            )
-        finally:
-            close = getattr(stream_resp, "close", None)
-            if close is not None:
-                close()
+        if final_response is not None:
+            _capture_response(self, final_response)
+        elif stop_reason is not None:
+            self.last_stop_reason = stop_reason
+        else:
+            self.last_stop_reason = "stop"
+        text = "".join(chunks)
+        self._commit_responses_cursor(cursor_state, _event_field(final_response, "id"), text=text)
 
     def _record_responses_stream_error(self, exc: BaseException) -> None:
         partial_chunk = getattr(exc, "_looplet_partial_chunk", None)
@@ -3003,7 +3168,7 @@ class OpenAIResponsesBackend(_ConversationBackend):
         self._prepare_and_begin(kwargs)
         stream_resp: Any = None
         try:
-            stream_resp = self._request_client().responses.create(**kwargs)
+            stream_resp = self._open_responses_stream(kwargs)
             blocks, stop_reason, final_response, _ = _consume_responses_stream(
                 stream_resp, on_chunk=on_chunk, on_tool_call=on_tool_call
             )
@@ -3027,7 +3192,7 @@ class OpenAIResponsesBackend(_ConversationBackend):
                 )
                 kwargs["stream"] = True
                 self._prepare_and_begin(kwargs)
-                stream_resp = self._request_client().responses.create(**kwargs)
+                stream_resp = self._open_responses_stream(kwargs)
                 try:
                     blocks, stop_reason, final_response, _ = _consume_responses_stream(
                         stream_resp, on_chunk=on_chunk, on_tool_call=on_tool_call
@@ -3068,7 +3233,7 @@ class OpenAIResponsesBackend(_ConversationBackend):
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[dict[str, Any]]:
-        if on_chunk is not None or on_tool_call is not None:
+        if self._transport == "websocket" or on_chunk is not None or on_tool_call is not None:
             return self.stream_with_tools(
                 prompt,
                 tools=tools,
@@ -3127,8 +3292,11 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         tool_choice: str = "auto",
         use_previous_response_id: bool = True,
         store: bool = True,
+        transport: Literal["http", "websocket"] = "http",
         request_options: dict[str, Any] | None = None,
     ) -> None:
+        if transport not in {"http", "websocket"}:
+            raise ValueError(f"Unsupported Responses transport: {transport!r}")
         self.configure_request_options(request_options)
         if client is None:
             from openai import AsyncOpenAI  # noqa: PLC0415
@@ -3145,6 +3313,12 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         self._tool_choice = tool_choice
         self._use_previous_response_id = use_previous_response_id
         self._store = store
+        self._transport: Literal["http", "websocket"] = transport
+        self._ws_lock = threading.RLock()
+        self._ws_manager: Any = None
+        self._ws_conn: Any = None
+        self._async_ws_locks: dict[int, Any] = {}
+        self._async_ws_loop_id: int | None = None
         self._cursor_lock = threading.RLock()
         self._previous_response_id: str | None = None
         self._synced_item_count: int = 0
@@ -3153,6 +3327,83 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         self._cached_resp_msgs: list[dict[str, Any]] = []
         self._cached_resp_items: list[dict[str, Any]] = []
         self.last_usage: dict[str, int] = {}
+
+    def _get_async_ws_lock(self) -> tuple[int, Any]:
+        import asyncio  # noqa: PLC0415
+
+        loop_id = id(asyncio.get_running_loop())
+        lock = self._async_ws_locks.get(loop_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._async_ws_locks[loop_id] = lock
+        return loop_id, lock
+
+    async def _close_ws_async_locked(self) -> None:
+        mgr, conn = self._ws_manager, self._ws_conn
+        self._ws_manager = None
+        self._ws_conn = None
+        self._async_ws_loop_id = None
+        if mgr is not None:
+            aexit: Any = getattr(mgr, "__aexit__", None)
+            if callable(aexit):
+                try:
+                    res: Any = aexit(None, None, None)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+        if conn is not None:
+            aclose = getattr(conn, "close", None)
+            if callable(aclose):
+                try:
+                    res = aclose()
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:  # noqa: BLE001
+                    pass
+
+    async def _open_responses_stream_async(self, kwargs: dict[str, Any]) -> Any:
+        if self._transport != "websocket":
+            return await self._request_client().responses.create(**kwargs)
+        ws_kwargs = {k: v for k, v in kwargs.items() if k != "stream"}
+        loop_id, lock = self._get_async_ws_lock()
+        await lock.acquire()
+        try:
+            if self._ws_conn is not None and self._async_ws_loop_id != loop_id:
+                await self._close_ws_async_locked()
+            reused = self._ws_conn is not None
+            if self._ws_conn is None:
+                mgr = self._request_client().responses.connect()
+                self._ws_conn = await mgr.__aenter__()
+                self._ws_manager = mgr
+                self._async_ws_loop_id = loop_id
+            try:
+                await self._ws_conn.response.create(**ws_kwargs)
+            except Exception:
+                await self._close_ws_async_locked()
+                if not reused:
+                    raise
+                mgr = self._request_client().responses.connect()
+                self._ws_conn = await mgr.__aenter__()
+                self._ws_manager = mgr
+                self._async_ws_loop_id = loop_id
+                await self._ws_conn.response.create(**ws_kwargs)
+            return _AsyncWebSocketTurnStream(self, self._ws_conn, lock)
+        except BaseException:
+            await self._close_ws_async_locked()
+            lock.release()
+            raise
+
+    async def aclose(self) -> Any:
+        await self._close_ws_async_locked()
+        close_fn = getattr(self._client, "close", None)
+        if callable(close_fn):
+            res = close_fn()
+            if inspect.isawaitable(res):
+                return await res
+            return res
+        return None
 
     async def generate(  # type: ignore[override]
         self,
@@ -3163,6 +3414,17 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         temperature: float | None = None,
         images: Sequence[str] | None = None,
     ) -> str:
+        if self._transport == "websocket":
+            parts: list[str] = []
+            async for chunk in self.stream(
+                prompt,
+                max_tokens=max_tokens,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                images=images,
+            ):
+                parts.append(chunk)
+            return "".join(parts)
         kwargs, cursor_state = self._build_responses_kwargs(
             prompt,
             tools=None,
@@ -3214,10 +3476,41 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         )
         kwargs["stream"] = True
         self._prepare_and_begin(kwargs)
+        chunks: list[str] = []
+        final_response: Any = None
+        stop_reason: str | None = None
+
+        async def _iter_once(active_kwargs: dict[str, Any]) -> AsyncGenerator[str, None]:
+            nonlocal final_response, stop_reason
+            stream_resp = await self._open_responses_stream_async(active_kwargs)
+            try:
+                async for event in stream_resp:
+                    etype = _event_field(event, "type")
+                    if etype == "response.output_text.delta":
+                        delta = _event_field(event, "delta")
+                        if isinstance(delta, str) and delta:
+                            chunks.append(delta)
+                            yield delta
+                    elif etype in {"response.completed", "response.incomplete", "response.failed"}:
+                        resp = _event_field(event, "response")
+                        if resp is not None:
+                            final_response = resp
+                        if etype == "response.incomplete":
+                            stop_reason = "incomplete"
+                        elif etype == "response.failed":
+                            err = _event_field(resp, "error")
+                            msg = _event_field(err, "message") or "Responses stream failed"
+                            raise RuntimeError(str(msg))
+                    elif etype in {"response.error", "error"}:
+                        raise RuntimeError(_responses_error_message(event))
+            finally:
+                await _close_async_stream(stream_resp)
+
         try:
-            stream_resp = await self._request_client().responses.create(**kwargs)
+            async for delta in _iter_once(kwargs):
+                yield delta
         except Exception as exc:
-            if self._recover_lost_previous_response(kwargs, exc):
+            if not chunks and self._recover_lost_previous_response(kwargs, exc):
                 kwargs, cursor_state = self._build_responses_kwargs(
                     prompt,
                     tools=None,
@@ -3229,45 +3522,18 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
                 )
                 kwargs["stream"] = True
                 self._prepare_and_begin(kwargs)
-                stream_resp = await self._request_client().responses.create(**kwargs)
+                async for delta in _iter_once(kwargs):
+                    yield delta
             else:
                 raise
-        chunks: list[str] = []
-        final_response: Any = None
-        stop_reason: str | None = None
-        try:
-            async for event in stream_resp:
-                etype = _event_field(event, "type")
-                if etype == "response.output_text.delta":
-                    delta = _event_field(event, "delta")
-                    if isinstance(delta, str) and delta:
-                        chunks.append(delta)
-                        yield delta
-                elif etype in {"response.completed", "response.incomplete", "response.failed"}:
-                    resp = _event_field(event, "response")
-                    if resp is not None:
-                        final_response = resp
-                    if etype == "response.incomplete":
-                        stop_reason = "incomplete"
-                    elif etype == "response.failed":
-                        err = _event_field(resp, "error")
-                        msg = _event_field(err, "message") or "Responses stream failed"
-                        raise RuntimeError(str(msg))
-                elif etype in {"response.error", "error"}:
-                    msg = _event_field(event, "message") or "Responses stream error"
-                    raise RuntimeError(str(msg))
-            if final_response is not None:
-                _capture_response(self, final_response)
-            elif stop_reason is not None:
-                self.last_stop_reason = stop_reason
-            else:
-                self.last_stop_reason = "stop"
-            text = "".join(chunks)
-            self._commit_responses_cursor(
-                cursor_state, _event_field(final_response, "id"), text=text
-            )
-        finally:
-            await _close_async_stream(stream_resp)
+        if final_response is not None:
+            _capture_response(self, final_response)
+        elif stop_reason is not None:
+            self.last_stop_reason = stop_reason
+        else:
+            self.last_stop_reason = "stop"
+        text = "".join(chunks)
+        self._commit_responses_cursor(cursor_state, _event_field(final_response, "id"), text=text)
 
     async def stream_with_tools(  # type: ignore[override]
         self,
@@ -3296,7 +3562,7 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         self._prepare_and_begin(kwargs)
         stream_resp: Any = None
         try:
-            stream_resp = await self._request_client().responses.create(**kwargs)
+            stream_resp = await self._open_responses_stream_async(kwargs)
             blocks, stop_reason, final_response, _ = await _consume_responses_stream_async(
                 stream_resp, on_chunk=on_chunk, on_tool_call=on_tool_call
             )
@@ -3318,7 +3584,7 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
                 )
                 kwargs["stream"] = True
                 self._prepare_and_begin(kwargs)
-                stream_resp = await self._request_client().responses.create(**kwargs)
+                stream_resp = await self._open_responses_stream_async(kwargs)
                 try:
                     blocks, stop_reason, final_response, _ = await _consume_responses_stream_async(
                         stream_resp, on_chunk=on_chunk, on_tool_call=on_tool_call
@@ -3355,7 +3621,7 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         on_chunk: Callable[[str, int], None] | None = None,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
     ) -> list[dict[str, Any]]:
-        if on_chunk is not None or on_tool_call is not None:
+        if self._transport == "websocket" or on_chunk is not None or on_tool_call is not None:
             return await self.stream_with_tools(
                 prompt,
                 tools=tools,

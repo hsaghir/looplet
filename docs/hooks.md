@@ -526,6 +526,40 @@ hooks = [EntityExtractor(), BriefingBuilder()]
 
 ---
 
+## Portable external hooks (`CommandHook`, `HttpHook`, `hooks.json`)
+
+When you want to reuse command or HTTP webhook policies across coding-agent ecosystems (such as Claude Code, GitHub Copilot, Codex, or Antigravity) without modifying the core loop, compose `CommandHook`, `HttpHook`, or `load_external_hooks()` as ordinary opt-in hooks:
+
+```python
+from looplet import CommandHook, HttpHook, composable_loop, load_external_hooks
+
+# 1. Programmatic command hook (argv list by default; stdin JSON -> stdout JSON or exit 2 to deny)
+guard = CommandHook(
+    ["python3", "hooks/check_bash.py"],
+    events=["PreToolUse"],       # accepts both snake_case ("pre_tool_use") and PascalCase aliases
+    matcher="bash|write",
+    timeout=5.0,
+)
+
+# 2. HTTP webhook hook (HTTPS required for remote hosts; localhost HTTP allowed)
+webhook = HttpHook(
+    "http://127.0.0.1:8080/hook",
+    events=["PreToolUse", "PostToolUse", "Stop"],
+)
+
+# 3. Load Claude Code / Copilot `.claude/settings.json` or flat `hooks.json`
+portable_hooks = load_external_hooks(".claude/settings.json")
+
+for step in composable_loop(llm=llm, task=task, tools=tools, hooks=[guard, webhook, *portable_hooks]):
+    ...
+```
+
+- **Decision compatibility:** understands exit code `2` (deny with stderr/stdout reason) as well as JSON responses using either native looplet fields (`permission`, `block`, `updated_args`, `updated_result`, `additional_context`, `stop`) or Claude Code / Copilot `hookSpecificOutput` (`permissionDecision`, `permissionDecisionReason`, `updatedInput`, `additionalContext`, `continue: false`).
+- **Fail-closed defaults:** on `pre_tool_use`, timeouts, crashes, non-zero exit codes (other than `2`), HTTP failures, and malformed JSON return `Deny(...)` when `fail_closed=True` (the default). On purely observational events (`session_start`, `stop`, `subagent_start`, `subagent_stop`), errors log a bounded warning without aborting the loop.
+- **Safety boundaries:** `CommandHook` defaults to `shell=False` (argv sequences) and terminates timed-out process groups; `HttpHook` refuses cleartext `http://` to non-localhost hosts unless `allow_insecure_http=True`; `load_external_hooks()` rejects shell metacharacters unless `allow_shell=True`.
+
+---
+
 ## Related: provenance hook
 
 `TrajectoryRecorder` (in `looplet.provenance`) is a hook that

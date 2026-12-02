@@ -557,9 +557,13 @@ for root_span in tracer.root_spans:
 `TracingHook` builds local loop and tool spans. `MetricsHook` counts steps,
 tool calls, errors, durations, and LLM response events. Its token fields remain
 zero unless the host records provider usage separately. These are in-memory
-structures, not a hosted telemetry service. Export them through an adapter
-owned by the application. The [OpenTelemetry recipe](recipes.md#opentelemetry)
-shows one integration shape.
+structures, not a hosted telemetry service. For industry-standard OpenTelemetry
+(OTLP) traces and metrics following the GenAI Semantic Conventions
+(`invoke_agent`, `chat`, `execute_tool`) plus W3C `TRACEPARENT` propagation into
+subprocess tools and MCP calls, attach `OTelGenAIHook` with `OTLPHttpExporter`,
+`OTLPFileExporter`, or `OTelSDKBridge`. Prompts, responses, tool arguments, and
+tool results are omitted by default unless explicitly opted in. See the
+[OpenTelemetry recipe](recipes.md#opentelemetry).
 
 Use `ProvenanceSink` when the goal is durable, replayable run evidence. Use
 streaming events, spans, and metrics when the goal is live operational

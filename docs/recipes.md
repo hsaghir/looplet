@@ -114,10 +114,33 @@ finally:
 
 ## OpenTelemetry
 
-Wrap the built-in `Tracer` with an OTel exporter:
+Looplet ships zero-dependency OTLP/HTTP JSON and OTLP JSONL file exporters plus an OTel GenAI Semantic Convention hook (`invoke_agent` -> `chat` / `execute_tool`) that propagates W3C `TRACEPARENT` into subprocess tools and MCP servers without installing `opentelemetry-sdk`:
 
 ```python
-from looplet import Tracer, TracingHook
+from looplet import OTelGenAIHook, OTLPFileExporter, OTLPHttpExporter, composable_loop
+
+# Option 1: zero-dep OTLP/HTTP JSON (honors OTEL_EXPORTER_OTLP_ENDPOINT / HEADERS)
+exporter = OTLPHttpExporter("http://127.0.0.1:4318")
+
+# Option 2: zero-dep local OTLP JSONL file (offline / CI friendly)
+# exporter = OTLPFileExporter("traces/otel-spans.jsonl")
+
+otel_hook = OTelGenAIHook(
+    exporter,
+    agent_name="support-agent",
+    model_name="gpt-5.4",
+    # Privacy-first defaults: prompts, responses, and tool payloads are omitted
+    # unless explicitly enabled (capture_prompts=True, max_tool_result_bytes=4096).
+)
+
+for step in composable_loop(llm=llm, task=task, tools=tools, hooks=[otel_hook]):
+    ...
+```
+
+If your application already configures the official `opentelemetry-sdk`, bridge directly using `OTelSDKBridge` (works with both `OTelGenAIHook` and `TracingHook`):
+
+```python
+from looplet import OTelGenAIHook, OTelSDKBridge, TracingHook
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.trace import TracerProvider
@@ -128,13 +151,8 @@ provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
 trace.set_tracer_provider(provider)
 otel_tracer = trace.get_tracer("looplet")
 
-class OTelBridge:
-    def __init__(self, otel): self.otel = otel
-    def start_span(self, name, **kw):
-        span = self.otel.start_span(name, attributes=kw)
-        return span   # duck-typed; must support .end() / .set_attribute()
-
-hooks = [TracingHook(OTelBridge(otel_tracer))]
+hooks = [OTelGenAIHook(OTelSDKBridge(otel_tracer), agent_name="my-agent")]
+# Or with TracingHook: hooks = [TracingHook(OTelSDKBridge(otel_tracer))]
 ```
 
 ## MCP server as a tool source

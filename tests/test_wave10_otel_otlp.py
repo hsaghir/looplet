@@ -409,6 +409,7 @@ def test_crashing_exporter_never_denies_pre_tool_use_or_breaks_loop() -> None:
         hooks=[OTelGenAIHook(_BrokenExporter())],
     )
     assert res.completed is True
+    assert res.output is not None
     assert res.output["answer"] == "survived"
 
 
@@ -505,3 +506,76 @@ def test_otel_extracts_canonical_looplet_usage_and_cache_tokens() -> None:
     ]
     assert "gen_ai.client.token.usage" in metric_names
     assert "gen_ai.client.operation.duration" in metric_names
+
+
+def test_otel_hardening_bool_validation_no_redirect_and_no_symlink(tmp_path: Path) -> None:
+    import os
+
+    with pytest.raises(ValueError, match="timeout"):
+        OTLPHttpExporter("http://127.0.0.1:4318", timeout=True)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="max_tool_result_bytes"):
+        OTelGenAIHook(InMemoryOTLPExporter(), max_tool_result_bytes=True)  # type: ignore[arg-type]
+
+    # 302 redirects must be refused (never follow HTTPS->HTTP downgrade or SSRF).
+    redirect_followed = False
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal redirect_followed
+            if self.path == "/followed":
+                redirect_followed = True
+                self.send_response(200)
+                self.end_headers()
+                return
+            self.send_response(302)
+            self.send_header("Location", "/followed")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    server = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        exporter = OTLPHttpExporter(f"http://127.0.0.1:{port}", timeout=2.0)
+        hook = OTelGenAIHook(exporter, agent_name="redirect-test")
+        tools = tools_from([], include_done=True, done_parameters={"answer": "Answer"})
+        llm = MockLLMBackend(responses=['{"tool": "done", "args": {"answer": "ok"}}'])
+        res = run_result(
+            llm,
+            task="test redirect refusal",
+            tools=tools,
+            config=LoopConfig(max_steps=3, use_native_tools=False),
+            hooks=[hook],
+        )
+        assert res.completed is True
+        assert redirect_followed is False
+        assert exporter.exported_spans == 0
+        assert exporter.dropped_spans >= 2
+        assert exporter.last_error == "HTTPError(302)"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # File exporter refuses symlink targets when O_NOFOLLOW is supported.
+    if hasattr(os, "O_NOFOLLOW"):
+        real_file = tmp_path / "real.jsonl"
+        real_file.write_text("do-not-overwrite\n", encoding="utf-8")
+        link_file = tmp_path / "link.jsonl"
+        link_file.symlink_to(real_file)
+        file_exporter = OTLPFileExporter(link_file)
+        from looplet.otel import OTLPSpan, new_span_id, new_trace_id
+
+        span = OTLPSpan(
+            trace_id=new_trace_id(),
+            span_id=new_span_id(),
+            name="test",
+            start_time_ns=1,
+            end_time_ns=2,
+        )
+        with pytest.raises(OSError):
+            file_exporter.export_spans([span])
+        assert real_file.read_text(encoding="utf-8") == "do-not-overwrite\n"

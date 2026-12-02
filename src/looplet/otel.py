@@ -416,7 +416,8 @@ class OTLPFileExporter:
     def _append_jsonl(self, target: Path, payload: dict[str, Any]) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n"
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(target, flags, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as handle:
             handle.write(line)
 
@@ -483,6 +484,25 @@ def _join_otlp_signal(base: str, suffix: str) -> str:
     return f"{stripped}{suffix}"
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse 3xx redirects to prevent HTTPS-to-HTTP downgrade and SSRF."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        del fp, newurl
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect refused: {msg}", headers, None)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 class OTLPHttpExporter:
     """Zero-dependency OTLP/HTTP JSON exporter using ``urllib.request``.
 
@@ -503,7 +523,12 @@ class OTLPHttpExporter:
         timeout: float = 5.0,
         allow_insecure_http: bool = False,
     ) -> None:
-        if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
             raise ValueError("timeout must be a positive finite number")
         base = endpoint or os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
         env_traces = os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
@@ -555,7 +580,7 @@ class OTLPHttpExporter:
         }
         req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout) as resp:
                 status = getattr(resp, "status", 200)
                 if status >= 400:
                     raise urllib.error.HTTPError(url, status, "OTLP error", resp.headers, None)
@@ -752,8 +777,12 @@ class OTelGenAIHook:
         span_attributes: Mapping[str, Any] | None = None,
         emit_metrics: bool = True,
     ) -> None:
-        if max_tool_result_bytes < 0:
-            raise ValueError("max_tool_result_bytes must be >= 0")
+        if (
+            isinstance(max_tool_result_bytes, bool)
+            or not isinstance(max_tool_result_bytes, int)
+            or max_tool_result_bytes < 0
+        ):
+            raise ValueError("max_tool_result_bytes must be a non-negative integer")
         self._exporter = exporter
         self._agent_name = agent_name
         self._provider_name = provider_name

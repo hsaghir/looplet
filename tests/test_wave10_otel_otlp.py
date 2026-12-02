@@ -472,3 +472,36 @@ async def test_async_loop_concurrent_tools_and_mcp_traceparent_meta() -> None:
         "traceparent": ctx.traceparent,
         "tracestate": "vendor=1",
     }
+
+
+def test_otel_extracts_canonical_looplet_usage_and_cache_tokens() -> None:
+    from looplet.events import EventPayload, LifecycleEvent
+
+    exporter = InMemoryOTLPExporter()
+    hook = OTelGenAIHook(exporter, agent_name="usage-agent", model_name="gpt-6-luna")
+    hook.on_event(EventPayload(event=LifecycleEvent.SESSION_START))
+    hook.on_event(EventPayload(event=LifecycleEvent.PRE_LLM_CALL, step_num=1))
+    hook.on_event(
+        EventPayload(
+            event=LifecycleEvent.POST_LLM_RESPONSE,
+            step_num=1,
+            usage={"input": 120, "output": 45, "cache_read": 30, "cache_write": 10},
+        )
+    )
+    hook.on_event(EventPayload(event=LifecycleEvent.STOP, termination_reason="done"))
+
+    chat = next(s for s in exporter.spans if s.name == "chat gpt-6-luna")
+    assert chat.attributes["gen_ai.usage.input_tokens"] == 120
+    assert chat.attributes["gen_ai.usage.output_tokens"] == 45
+    assert chat.attributes["gen_ai.usage.cache_read.input_tokens"] == 30
+    assert chat.attributes["gen_ai.usage.cache_creation.input_tokens"] == 10
+    assert exporter.metric_payloads
+    metric_names = [
+        m["name"]
+        for batch in exporter.metric_payloads
+        for rm in batch["resourceMetrics"]
+        for sm in rm["scopeMetrics"]
+        for m in sm["metrics"]
+    ]
+    assert "gen_ai.client.token.usage" in metric_names
+    assert "gen_ai.client.operation.duration" in metric_names

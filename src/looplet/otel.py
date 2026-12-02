@@ -691,32 +691,35 @@ class OTelSDKBridge:
 # ── OTel GenAI Semantic Convention Hook ──────────────────────────
 
 
-def _extract_usage_counts(usage: Any) -> tuple[int | None, int | None]:
+def _extract_usage_counts(usage: Any) -> dict[str, int]:
+    """Extract normalized token counts from looplet or provider usage shapes."""
     if usage is None:
-        return None, None
-    if isinstance(usage, Mapping):
-        in_tok = usage.get("input_tokens")
-        if in_tok is None:
-            in_tok = usage.get("prompt_tokens")
-        out_tok = usage.get("output_tokens")
-        if out_tok is None:
-            out_tok = usage.get("completion_tokens")
-    else:
-        in_tok = getattr(usage, "input_tokens", None)
-        if in_tok is None:
-            in_tok = getattr(usage, "prompt_tokens", None)
-        out_tok = getattr(usage, "output_tokens", None)
-        if out_tok is None:
-            out_tok = getattr(usage, "completion_tokens", None)
-    try:
-        in_val = int(in_tok) if in_tok is not None else None
-    except (TypeError, ValueError):
-        in_val = None
-    try:
-        out_val = int(out_tok) if out_tok is not None else None
-    except (TypeError, ValueError):
-        out_val = None
-    return in_val, out_val
+        return {}
+
+    def _pick(*keys: str) -> int | None:
+        for key in keys:
+            raw = usage.get(key) if isinstance(usage, Mapping) else getattr(usage, key, None)
+            if raw is not None and not isinstance(raw, bool):
+                try:
+                    return int(raw)
+                except (TypeError, ValueError):
+                    continue
+        return None
+
+    out: dict[str, int] = {}
+    in_tok = _pick("input", "input_tokens", "prompt_tokens")
+    out_tok = _pick("output", "output_tokens", "completion_tokens")
+    cache_read = _pick("cache_read", "cache_read_input_tokens")
+    cache_write = _pick("cache_write", "cache_creation_input_tokens")
+    if in_tok is not None:
+        out["input"] = in_tok
+    if out_tok is not None:
+        out["output"] = out_tok
+    if cache_read is not None and cache_read > 0:
+        out["cache_read"] = cache_read
+    if cache_write is not None and cache_write > 0:
+        out["cache_write"] = cache_write
+    return out
 
 
 class OTelGenAIHook:
@@ -1059,11 +1062,19 @@ class OTelGenAIHook:
         span.status_code = status_code
         span.status_message = status_message
         if payload is not None:
-            in_tok, out_tok = _extract_usage_counts(payload.usage)
+            usage_counts = _extract_usage_counts(payload.usage)
+            in_tok = usage_counts.get("input")
+            out_tok = usage_counts.get("output")
             if in_tok is not None:
                 span.attributes["gen_ai.usage.input_tokens"] = in_tok
             if out_tok is not None:
                 span.attributes["gen_ai.usage.output_tokens"] = out_tok
+            if "cache_read" in usage_counts:
+                span.attributes["gen_ai.usage.cache_read.input_tokens"] = usage_counts["cache_read"]
+            if "cache_write" in usage_counts:
+                span.attributes["gen_ai.usage.cache_creation.input_tokens"] = usage_counts[
+                    "cache_write"
+                ]
             if self._capture_responses and payload.raw_response is not None:
                 span.attributes["gen_ai.response.preview"] = self._safe_text(payload.raw_response)
             if self._emit_metrics:

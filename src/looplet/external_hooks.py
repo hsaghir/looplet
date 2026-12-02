@@ -116,6 +116,16 @@ _CONTROL_EVENTS = frozenset(
     }
 )
 
+_TOOL_EVENTS = frozenset(
+    {
+        LifecycleEvent.PRE_TOOL_USE,
+        LifecycleEvent.POST_TOOL_USE,
+        LifecycleEvent.POST_TOOL_FAILURE,
+        LifecycleEvent.TOOL_PROGRESS,
+        LifecycleEvent.DONE_ACCEPTED,
+    }
+)
+
 
 def normalize_hook_event(name: str | LifecycleEvent) -> LifecycleEvent:
     """Resolve a looplet snake_case or standard PascalCase event name."""
@@ -154,7 +164,7 @@ def _compile_matcher(matcher: str | None) -> re.Pattern[str] | None:
 
 def _active_trace_headers() -> dict[str, str]:
     try:
-        from looplet.otel import trace_context_env  # type: ignore[import-not-found]
+        from looplet.otel import trace_context_env
 
         return dict(trace_context_env())
     except Exception:  # noqa: BLE001
@@ -395,10 +405,22 @@ class _BaseExternalHook:
         max_response_bytes: int = 262_144,
         include_prompt: bool = False,
     ) -> None:
-        if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
             raise ValueError("timeout must be a positive finite number")
-        if max_payload_bytes <= 0 or max_response_bytes <= 0:
-            raise ValueError("payload and response byte limits must be positive")
+        if (
+            isinstance(max_payload_bytes, bool)
+            or not isinstance(max_payload_bytes, int)
+            or isinstance(max_response_bytes, bool)
+            or not isinstance(max_response_bytes, int)
+            or max_payload_bytes <= 0
+            or max_response_bytes <= 0
+        ):
+            raise ValueError("payload and response byte limits must be positive integers")
         self.events = _normalize_events(events)
         self.matcher = matcher
         self._matcher_re = _compile_matcher(matcher)
@@ -411,7 +433,7 @@ class _BaseExternalHook:
     def _matches(self, payload: EventPayload) -> bool:
         if payload.event not in self.events:
             return False
-        if self._matcher_re is None:
+        if self._matcher_re is None or payload.event not in _TOOL_EVENTS:
             return True
         tc = payload.tool_call
         tool_name = str(getattr(tc, "tool", "") or "") if tc is not None else ""
@@ -616,6 +638,25 @@ def _validate_webhook_url(url: str, *, allow_insecure_http: bool) -> str:
     return url
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse 3xx redirects to prevent HTTPS-to-HTTP downgrade and SSRF."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        del fp, newurl
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect refused: {msg}", headers, None)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 class HttpHook(_BaseExternalHook):
     """POST lifecycle event JSON to an HTTP(S) webhook and apply returned decisions."""
 
@@ -667,7 +708,7 @@ class HttpHook(_BaseExternalHook):
 
         req = urllib.request.Request(self.url, data=body, headers=req_headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=self.timeout) as resp:
                 status = getattr(resp, "status", 200)
                 if status == 204:
                     return None
@@ -720,7 +761,15 @@ def _build_hook_from_spec(
     base_dir: Path | None,
 ) -> CommandHook | HttpHook:
     hook_type = str(spec.get("type", "")).strip().lower()
-    timeout = float(spec.get("timeout", 10.0))
+    raw_timeout = spec.get("timeout", 10.0)
+    if (
+        isinstance(raw_timeout, bool)
+        or not isinstance(raw_timeout, (int, float))
+        or not math.isfinite(raw_timeout)
+        or raw_timeout <= 0
+    ):
+        raise ValueError("hook 'timeout' must be a positive finite number")
+    timeout = float(raw_timeout)
     fail_closed = bool(spec.get("fail_closed", True))
     include_prompt = bool(spec.get("include_prompt", False))
 
@@ -850,11 +899,13 @@ def load_external_hooks(
                 raise ValueError(f"Hook entry {index} must declare a non-empty 'events' list")
             events = [normalize_hook_event(ev) for ev in raw_events]
             matcher = item.get("matcher")
+            if matcher is not None and not isinstance(matcher, str):
+                raise ValueError(f"Hook entry {index} matcher must be a string")
             loaded.append(
                 _build_hook_from_spec(
                     item,
                     events=events,
-                    matcher=matcher if isinstance(matcher, str) else None,
+                    matcher=matcher,
                     allow_shell=allow_shell,
                     allow_insecure_http=allow_insecure_http,
                     base_dir=resolved_base,

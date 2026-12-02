@@ -469,3 +469,238 @@ async def test_command_hook_runs_non_blocking_in_async_loop(tmp_path: Path) -> N
     )
     assert res.completed is True
     assert ran == ["good"]
+
+
+def test_matcher_preserves_non_tool_events_and_hardening_checks(tmp_path: Path) -> None:
+    # 1. bool numeric validation + flat non-string matcher validation
+    with pytest.raises(ValueError, match="timeout"):
+        CommandHook([sys.executable, "-c", "pass"], timeout=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="positive integers"):
+        HttpHook("http://127.0.0.1:1/hook", max_payload_bytes=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="timeout"):
+        load_external_hooks(
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "events": ["PreToolUse"],
+                        "command": [sys.executable, "-c", "pass"],
+                        "timeout": True,
+                    }
+                ]
+            }
+        )
+    with pytest.raises(ValueError, match="matcher"):
+        load_external_hooks(
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "events": ["PreToolUse"],
+                        "command": [sys.executable, "-c", "pass"],
+                        "matcher": 123,
+                    }
+                ]
+            }
+        )
+
+    # 2. matcher filters tool events only; SessionStart and Stop still fire!
+    seen_events: list[tuple[str, str | None]] = []
+
+    class _RecorderHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length))
+            seen_events.append((body["hook_event_name"], body.get("tool_name")))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    server = HTTPServer(("127.0.0.1", 0), _RecorderHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+
+        @tool
+        def alpha() -> dict[str, bool]:
+            """Alpha."""
+            return {"ok": True}
+
+        @tool
+        def beta() -> dict[str, bool]:
+            """Beta."""
+            return {"ok": True}
+
+        tools = tools_from([alpha, beta], include_done=True, done_parameters={"answer": "Answer"})
+        hook = HttpHook(
+            f"http://127.0.0.1:{port}/events",
+            events=["SessionStart", "PreToolUse", "Stop"],
+            matcher="^alpha$",
+            timeout=3.0,
+        )
+        llm = MockLLMBackend(
+            responses=[
+                '{"tool": "alpha", "args": {}}',
+                '{"tool": "beta", "args": {}}',
+                '{"tool": "done", "args": {"answer": "finished"}}',
+            ]
+        )
+        res = run_result(
+            llm,
+            task="matcher non-tool test",
+            tools=tools,
+            config=LoopConfig(max_steps=5, use_native_tools=False),
+            hooks=[hook],
+        )
+        assert res.completed is True
+        assert ("SessionStart", None) in seen_events
+        assert ("PreToolUse", "alpha") in seen_events
+        assert ("PreToolUse", "beta") not in seen_events
+        assert ("Stop", None) in seen_events
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # 3. HttpHook refuses 302 redirects and fails closed on PreToolUse
+    redirect_followed = False
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            nonlocal redirect_followed
+            if self.path == "/followed":
+                redirect_followed = True
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
+            self.send_response(302)
+            self.send_header("Location", "/followed")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    rserver = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    rport = rserver.server_address[1]
+    rthread = threading.Thread(target=rserver.serve_forever, daemon=True)
+    rthread.start()
+    try:
+        ran: list[str] = []
+
+        @tool
+        def sensitive() -> dict[str, bool]:
+            """Sensitive."""
+            ran.append("ran")
+            return {"ok": True}
+
+        tools = tools_from([sensitive], include_done=True, done_parameters={"answer": "Answer"})
+        hook = HttpHook(
+            f"http://127.0.0.1:{rport}/hook",
+            events=["PreToolUse"],
+            matcher="sensitive",
+            timeout=2.0,
+            fail_closed=True,
+        )
+        llm = MockLLMBackend(
+            responses=[
+                '{"tool": "sensitive", "args": {}}',
+                '{"tool": "done", "args": {"answer": "blocked"}}',
+            ]
+        )
+        res = run_result(
+            llm,
+            task="test redirect refusal",
+            tools=tools,
+            config=LoopConfig(max_steps=4, use_native_tools=False),
+            hooks=[hook],
+        )
+        assert res.completed is True
+        assert redirect_followed is False
+        assert ran == []
+        assert res.steps[0].tool_result.error is not None
+        assert "http_302" in res.steps[0].tool_result.error
+    finally:
+        rserver.shutdown()
+        rserver.server_close()
+
+
+def test_otel_traceparent_propagates_to_command_hook_and_http_hook(tmp_path: Path) -> None:
+    from looplet.otel import InMemoryOTLPExporter, OTelGenAIHook
+
+    cmd_log = tmp_path / "cmd_trace.json"
+    cmd_script = tmp_path / "record_trace.py"
+    cmd_script.write_text(
+        "import json, os, sys\n"
+        "payload = json.loads(sys.stdin.read())\n"
+        f"out_path = {str(cmd_log)!r}\n"
+        "data = {'env_tp': os.environ.get('TRACEPARENT'), 'wire_tp': payload.get('traceparent')}\n"
+        "with open(out_path, 'w', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(data))\n",
+        encoding="utf-8",
+    )
+
+    http_traces: list[tuple[str | None, str | None]] = []
+
+    class _TraceHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length))
+            http_traces.append((self.headers.get("traceparent"), body.get("traceparent")))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    server = HTTPServer(("127.0.0.1", 0), _TraceHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+
+        @tool
+        def ping() -> dict[str, bool]:
+            """Ping."""
+            return {"pong": True}
+
+        exporter = InMemoryOTLPExporter()
+        otel_hook = OTelGenAIHook(exporter, agent_name="combined-agent")
+        cmd_hook = CommandHook(
+            [sys.executable, str(cmd_script)],
+            events=["PreToolUse"],
+            matcher="ping",
+        )
+        http_hook = HttpHook(
+            f"http://127.0.0.1:{port}/trace",
+            events=["PreToolUse"],
+            matcher="ping",
+        )
+        tools = tools_from([ping], include_done=True, done_parameters={"answer": "Answer"})
+        llm = MockLLMBackend(
+            responses=[
+                '{"tool": "ping", "args": {}}',
+                '{"tool": "done", "args": {"answer": "ok"}}',
+            ]
+        )
+        res = run_result(
+            llm,
+            task="combined otel and external hooks",
+            tools=tools,
+            config=LoopConfig(max_steps=4, use_native_tools=False),
+            hooks=[otel_hook, cmd_hook, http_hook],
+        )
+        assert res.completed is True
+        assert otel_hook.trace_id is not None
+        ping_span = next(s for s in exporter.spans if s.name == "execute_tool ping")
+        expected_tp = f"00-{otel_hook.trace_id}-{ping_span.span_id}-01"
+
+        cmd_data = json.loads(cmd_log.read_text(encoding="utf-8"))
+        assert cmd_data["env_tp"] == expected_tp
+        assert cmd_data["wire_tp"] == expected_tp
+        assert http_traces == [(expected_tp, expected_tp)]
+    finally:
+        server.shutdown()
+        server.server_close()

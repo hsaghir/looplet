@@ -155,6 +155,14 @@ if TYPE_CHECKING:
     )
     from looplet.events import EventPayload, LifecycleEvent
     from looplet.execution_session import ExecutionSession
+    from looplet.external_hooks import (
+        HOOK_EVENT_ALIASES,
+        CommandHook,
+        HttpHook,
+        load_external_hooks,
+        normalize_hook_event,
+        parse_external_hook_decision,
+    )
     from looplet.gemini_backend import (
         AsyncGeminiBackend,
         AsyncGeminiStreamingBackend,
@@ -456,6 +464,14 @@ _EXPORT_MODULES: dict[str, tuple[str, ...]] = {
     ),
     "looplet.eval_diff": ("EvalRunDiff", "diff_eval_runs"),
     "looplet.events": ("EventPayload", "LifecycleEvent"),
+    "looplet.external_hooks": (
+        "HOOK_EVENT_ALIASES",
+        "CommandHook",
+        "HttpHook",
+        "load_external_hooks",
+        "normalize_hook_event",
+        "parse_external_hook_decision",
+    ),
     "looplet.execution_session": ("ExecutionSession",),
     "looplet.harness": ("ResolvedHarness", "resolve_harness"),
     "looplet.harness_snapshot": ("serialize_harness",),
@@ -842,6 +858,12 @@ __all__ = [
     "DomainAdapter",
     "emit_event",
     "LifecycleEvent",
+    "HOOK_EVENT_ALIASES",
+    "CommandHook",
+    "HttpHook",
+    "load_external_hooks",
+    "normalize_hook_event",
+    "parse_external_hook_decision",
     "EventPayload",
     "CancelToken",
     "ToolContext",

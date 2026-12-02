@@ -304,12 +304,19 @@ class MCPToolAdapter:
         elif os.name == "nt":
             process_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
+        from looplet.otel import trace_context_env  # noqa: PLC0415
+
         child_env = None
         if not self._inherit_env:
             child_env = dict(self._env or {})
-        elif self._env is not None:
-            child_env = dict(os.environ)
-            child_env.update(self._env)
+        else:
+            trace_env = trace_context_env()
+            if self._env is not None or trace_env:
+                child_env = dict(os.environ)
+                if trace_env:
+                    child_env.update(trace_env)
+                if self._env is not None:
+                    child_env.update(self._env)
 
         with self._stderr_lock:
             self._stderr_chunks.clear()
@@ -767,13 +774,19 @@ class MCPToolAdapter:
                 raise MCPToolError("MCP structured arguments must be prepared before dispatch")
             tok = _ACTIVE_CANCEL_TOKEN.set(cancel_token)
             try:
-                resp = self._send_request(
-                    "tools/call",
-                    {
-                        "name": tool_name,
-                        "arguments": kwargs,
-                    },
-                )
+                from looplet.otel import current_trace_context  # noqa: PLC0415
+
+                call_params: dict[str, Any] = {
+                    "name": tool_name,
+                    "arguments": kwargs,
+                }
+                trace_ctx = current_trace_context()
+                if trace_ctx is not None:
+                    meta: dict[str, str] = {"traceparent": trace_ctx.traceparent}
+                    if trace_ctx.tracestate:
+                        meta["tracestate"] = trace_ctx.tracestate
+                    call_params["_meta"] = meta
+                resp = self._send_request("tools/call", call_params)
             finally:
                 _ACTIVE_CANCEL_TOKEN.reset(tok)
             if resp is None:

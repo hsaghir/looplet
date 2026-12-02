@@ -228,11 +228,25 @@ def run_subprocess_tool(
     elif os.name == "nt":
         process_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
+    from looplet.otel import trace_context_env  # noqa: PLC0415
+
+    trace_env = trace_context_env()
+    effective_env: dict[str, str] | None
+    if env is not None:
+        effective_env = dict(env)
+        if trace_env and "TRACEPARENT" not in effective_env:
+            effective_env.update(trace_env)
+    elif trace_env:
+        effective_env = dict(os.environ)
+        effective_env.update(trace_env)
+    else:
+        effective_env = None
+
     proc = subprocess.Popen(
         command,
         shell=isinstance(command, str),
         cwd=effective_cwd,
-        env=dict(env) if env is not None else None,
+        env=effective_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

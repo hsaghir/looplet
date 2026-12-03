@@ -2087,30 +2087,33 @@ async def run_cartridge_evals_async(
                 ),
             )
         )
-        hook, task, case_llm, run_llm, recorder = _bind_eval_case_execution(
-            preset,
-            bundle,
-            case,
-            run_dir=run_dir,
-            max_steps=max_steps,
-            judge_llm=judge_llm,
-            llm=llm,
-            is_llm_factory=is_llm_factory,
-            capture=capture,
-            redact=redact,
-            redact_upstream=redact_upstream,
-        )
-
+        hook: EvalHook | None = None
+        task = {k: v for k, v in (case.task or {}).items() if k != "files"}
+        case_llm: Any = None
+        recorder: Any = None
         failed = False
         interrupted_context = None
         try:
+            hook, task, case_llm, run_llm, recorder = _bind_eval_case_execution(
+                preset,
+                bundle,
+                case,
+                run_dir=run_dir,
+                max_steps=max_steps,
+                judge_llm=judge_llm,
+                llm=llm,
+                is_llm_factory=is_llm_factory,
+                capture=capture,
+                redact=redact,
+                redact_upstream=redact_upstream,
+            )
             async for _ in preset.run_async(
                 run_llm, task=task, extra_hooks=[recorder] if recorder is not None else []
             ):
                 pass
         except BaseException as exc:
             failed = True
-            interrupted_context = hook.context or EvalContext(
+            interrupted_context = (hook.context if hook is not None else None) or EvalContext(
                 steps=list(preset.state.steps), task=task, stop_reason="error"
             )
             interrupted_context.metadata["eval_run_error"] = {
@@ -2121,9 +2124,15 @@ async def run_cartridge_evals_async(
         finally:
             try:
                 _finalize_eval_context_metadata(
-                    interrupted_context or hook.context, preset, failed=failed
+                    interrupted_context or (hook.context if hook is not None else None),
+                    preset,
+                    failed=failed,
                 )
-                if run_dir is not None:
+                if run_dir is not None and (
+                    recorder is not None
+                    or interrupted_context is not None
+                    or (hook is not None and hook.context is not None)
+                ):
                     await _run_persistence(
                         lambda: save_eval_run(
                             run_dir,
@@ -2136,7 +2145,7 @@ async def run_cartridge_evals_async(
                     )
             finally:
                 preset.close()
-                if is_llm_factory:
+                if is_llm_factory and case_llm is not None:
                     aclose = getattr(case_llm, "aclose", None)
                     close_llm = getattr(case_llm, "close", None)
                     if callable(aclose):
@@ -2150,6 +2159,7 @@ async def run_cartridge_evals_async(
                 if failed and run_dir is None:
                     shutil.rmtree(sandbox, ignore_errors=True)
 
+        assert hook is not None
         return _make_eval_run_record(case, hook, run_dir, sandbox)
 
     try:
@@ -2258,29 +2268,33 @@ def _run_case_evals(
             load_definitions=load_definitions,
             build_preset=build_preset,
         )
-        hook, task, case_llm, run_llm, recorder = _bind_eval_case_execution(
-            preset,
-            bundle,
-            case,
-            run_dir=run_dir,
-            max_steps=max_steps,
-            judge_llm=judge_llm,
-            llm=llm,
-            is_llm_factory=is_llm_factory,
-            capture=capture,
-            redact=redact,
-            redact_upstream=redact_upstream,
-        )
+        hook: EvalHook | None = None
+        task = {k: v for k, v in (case.task or {}).items() if k != "files"}
+        case_llm: Any = None
+        recorder: Any = None
         failed = False
         interrupted_context = None
         try:
+            hook, task, case_llm, run_llm, recorder = _bind_eval_case_execution(
+                preset,
+                bundle,
+                case,
+                run_dir=run_dir,
+                max_steps=max_steps,
+                judge_llm=judge_llm,
+                llm=llm,
+                is_llm_factory=is_llm_factory,
+                capture=capture,
+                redact=redact,
+                redact_upstream=redact_upstream,
+            )
             for _ in preset.run(
                 run_llm, task=task, extra_hooks=[recorder] if recorder is not None else []
             ):
                 pass
         except BaseException as exc:
             failed = True
-            interrupted_context = hook.context or EvalContext(
+            interrupted_context = (hook.context if hook is not None else None) or EvalContext(
                 steps=list(preset.state.steps), task=task, stop_reason="error"
             )
             interrupted_context.metadata["eval_run_error"] = {
@@ -2291,9 +2305,15 @@ def _run_case_evals(
         finally:
             try:
                 _finalize_eval_context_metadata(
-                    interrupted_context or hook.context, preset, failed=failed
+                    interrupted_context or (hook.context if hook is not None else None),
+                    preset,
+                    failed=failed,
                 )
-                if run_dir is not None:
+                if run_dir is not None and (
+                    recorder is not None
+                    or interrupted_context is not None
+                    or (hook is not None and hook.context is not None)
+                ):
                     save_eval_run(
                         run_dir,
                         recorder=recorder,
@@ -2305,11 +2325,12 @@ def _run_case_evals(
             finally:
                 preset.close()
                 close_llm = getattr(case_llm, "close", None)
-                if is_llm_factory and callable(close_llm):
+                if is_llm_factory and case_llm is not None and callable(close_llm):
                     close_llm()
                 if failed and run_dir is None:
                     shutil.rmtree(sandbox, ignore_errors=True)
 
+        assert hook is not None
         return _make_eval_run_record(case, hook, run_dir, sandbox)
 
     if max_concurrency == 1 or len(selected) <= 1:

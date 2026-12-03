@@ -508,6 +508,36 @@ def test_otel_extracts_canonical_looplet_usage_and_cache_tokens() -> None:
     assert "gen_ai.client.operation.duration" in metric_names
 
 
+def test_otel_extracts_mapping_proxy_and_openai_cached_details() -> None:
+    from types import MappingProxyType
+
+    from looplet.events import EventPayload, LifecycleEvent
+
+    exporter = InMemoryOTLPExporter()
+    hook = OTelGenAIHook(exporter, agent_name="usage-agent", model_name="gpt-5")
+    hook.on_event(EventPayload(event=LifecycleEvent.SESSION_START))
+    hook.on_event(EventPayload(event=LifecycleEvent.PRE_LLM_CALL, step_num=1))
+    hook.on_event(
+        EventPayload(
+            event=LifecycleEvent.POST_LLM_RESPONSE,
+            step_num=1,
+            usage=MappingProxyType(
+                {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "prompt_tokens_details": MappingProxyType({"cached_tokens": 30}),
+                }
+            ),
+        )
+    )
+    hook.on_event(EventPayload(event=LifecycleEvent.STOP, termination_reason="done"))
+
+    chat = next(s for s in exporter.spans if s.name == "chat gpt-5")
+    assert chat.attributes["gen_ai.usage.input_tokens"] == 70
+    assert chat.attributes["gen_ai.usage.output_tokens"] == 20
+    assert chat.attributes["gen_ai.usage.cache_read.input_tokens"] == 30
+
+
 def test_otel_hardening_bool_validation_no_redirect_and_no_symlink(tmp_path: Path) -> None:
     import os
 

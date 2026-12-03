@@ -179,5 +179,45 @@ class TestBudgetWarningHook:
             BudgetWarningHook(thresholds=(1.5,))
 
 
+class TestPerToolLimitDefaultLimit:
+    def test_default_limit_caps_all_tools(self) -> None:
+        hook = PerToolLimitHook(default_limit=2)
+        tc = _call("search", q="x")
+        assert hook.pre_dispatch(None, None, tc, 1) is None
+        assert hook.pre_dispatch(None, None, tc, 2) is None
+        result = hook.pre_dispatch(None, None, tc, 3)
+        assert result is not None and result.error and "limit" in result.error.lower()
+
+    def test_limits_override_default(self) -> None:
+        hook = PerToolLimitHook(default_limit=10, limits={"search": 1})
+        tc_search = _call("search")
+        tc_other = _call("other")
+        assert hook.pre_dispatch(None, None, tc_search, 1) is None
+        result = hook.pre_dispatch(None, None, tc_search, 2)
+        assert result is not None and result.error
+        for i in range(10):
+            assert hook.pre_dispatch(None, None, tc_other, i) is None
+        result = hook.pre_dispatch(None, None, tc_other, 11)
+        assert result is not None and result.error
+
+    def test_requires_limits_or_default(self) -> None:
+        with pytest.raises(TypeError, match="at least one"):
+            PerToolLimitHook()
+
+    def test_limits_only_no_default(self) -> None:
+        hook = PerToolLimitHook(limits={"bash": 3})
+        tc_bash = _call("bash")
+        tc_other = _call("unlisted")
+        for _ in range(3):
+            assert hook.pre_dispatch(None, None, tc_bash, 1) is None
+        assert hook.pre_dispatch(None, None, tc_bash, 4) is not None
+        for i in range(100):
+            assert hook.pre_dispatch(None, None, tc_other, i) is None
+
+    def test_negative_default_limit_raises(self) -> None:
+        with pytest.raises(ValueError, match="default_limit"):
+            PerToolLimitHook(default_limit=-1)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

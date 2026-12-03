@@ -702,3 +702,37 @@ class TestRegistryIntrospect:
         info = reg.introspect()
         tool_info = info["tools"][0]
         assert tool_info["parameters"] == params
+
+
+class TestApiSchemaRequired:
+    def test_simple_format_api_schema_has_required(self) -> None:
+        from looplet import ToolSpec
+
+        spec = ToolSpec(
+            name="add",
+            description="Sum two numbers.",
+            parameters={"a": "int", "b": "int"},
+            execute=lambda *, a, b: {},
+        )
+        assert spec.to_api_schema()["input_schema"]["required"] == ["a", "b"]
+
+    def test_json_schema_format_api_schema_passes_required_through(self) -> None:
+        from looplet import ToolSpec
+
+        spec = ToolSpec(
+            name="q",
+            description="d",
+            parameters={
+                "type": "object",
+                "properties": {"x": {"type": "integer"}, "y": {"type": "string"}},
+                "required": ["x"],
+            },
+            execute=lambda **_: {},
+        )
+        assert spec.to_api_schema()["input_schema"]["required"] == ["x"]
+
+    def test_no_params_api_schema_empty_required(self) -> None:
+        from looplet import ToolSpec
+
+        spec = ToolSpec(name="ping", description="d", parameters={}, execute=lambda: {})
+        assert spec.to_api_schema()["input_schema"]["required"] == []

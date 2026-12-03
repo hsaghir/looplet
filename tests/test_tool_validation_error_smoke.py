@@ -316,3 +316,41 @@ class TestRequiredArgAdmission:
         r = registry.dispatch(ToolCall(tool="bash", args={"command": None}))
         assert r.error_detail is not None
         assert r.error_detail.retriable
+
+    def test_missing_arg_error_is_not_truncated_midword(self) -> None:
+        reg = BaseToolRegistry()
+        reg.register(
+            ToolSpec(
+                name="tool",
+                description="x",
+                parameters={"verylongargumentname": "str"},
+                execute=lambda *, verylongargumentname: {},
+            )
+        )
+        result = reg.dispatch(ToolCall(tool="tool", args={}))
+        assert result.error_detail is not None
+        assert result.error_detail.kind == ErrorKind.VALIDATION
+        assert "verylongargumentname" in (result.error or "")
+        assert "Expected:" in (result.error or "")
+
+    def test_json_schema_required_args_validated(self) -> None:
+        reg = BaseToolRegistry()
+        reg.register(
+            ToolSpec(
+                name="fetch",
+                description="x",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string"},
+                        "timeout": {"type": "integer"},
+                    },
+                    "required": ["url"],
+                },
+                execute=lambda *, url, timeout=30: {"ok": True},
+            )
+        )
+        r1 = reg.dispatch(ToolCall(tool="fetch", args={"timeout": 10}))
+        assert r1.error is not None and "url" in r1.error
+        r2 = reg.dispatch(ToolCall(tool="fetch", args={"url": "http://x"}))
+        assert r2.error is None

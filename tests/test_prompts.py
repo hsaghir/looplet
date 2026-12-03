@@ -228,3 +228,23 @@ class TestNoBackwardCompatParams:
     def test_session_log_param_exists(self) -> None:
         sig = inspect.signature(build_prompt)
         assert "session_log" in sig.parameters
+
+
+class TestActionPromptSchemaHint:
+    def test_default_prompt_mentions_tool_and_args_keys(self) -> None:
+        from looplet import BaseToolRegistry, preview_prompt
+
+        out = preview_prompt(task={"goal": "x"}, tools=BaseToolRegistry())
+        assert '"tool"' in out
+        assert '"args"' in out
+        assert '"reasoning"' in out
+        assert "JSON only" in out
+
+    def test_custom_action_prompt_still_respected(self) -> None:
+        out = build_prompt(
+            task={"goal": "x"},
+            tool_catalog="",
+            action_prompt="CUSTOM PROMPT",
+        )
+        assert "CUSTOM PROMPT" in out
+        assert '"tool"' not in out

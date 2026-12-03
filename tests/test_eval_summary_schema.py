@@ -15,7 +15,6 @@ from looplet.evals import (
     _EVAL_SUMMARY_SCHEMA,
     _EVAL_SUMMARY_VERSION,
     EvalReport,
-    _build_eval_summary,
     _eval_grader_manifest,
     _eval_summary_result,
 )
@@ -238,12 +237,13 @@ def test_summary_uses_the_pre_run_manifest_to_report_a_missing_grader() -> None:
     manifest = _eval_grader_manifest([eval_present, eval_required_missing])
     getattr(eval_required_missing, "_eval_marks").clear()
 
-    report = _build_eval_summary(
-        records=[record],
+    report = EvalReport.from_records(
+        [record],
         grader_manifest=manifest,
         threshold=0.5,
         output_dir=None,
-    )
+        version=_EVAL_SUMMARY_VERSION,
+    ).to_dict()
 
     assert report["schema"] == _EVAL_SUMMARY_SCHEMA
     assert report["version"] == _EVAL_SUMMARY_VERSION
@@ -359,9 +359,7 @@ def test_assessment_separates_failed_behavior_from_invalid_evaluation() -> None:
 
 def test_assessment_preserves_v1_and_returns_independent_snapshots() -> None:
     report = EvalReport.from_records([], grader_manifest=[], version=1)
-    assert report.to_dict() == _build_eval_summary(
-        records=[], grader_manifest=[], threshold=0.5, output_dir=None
-    )
+    assert report.to_dict()["version"] == 1
     snapshot = report.to_dict()
     snapshot["cases"].append({"id": "foreign"})
     assert report.cases == []

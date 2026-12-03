@@ -66,34 +66,6 @@ def _make_loop_generator(steps: list, return_value: dict | None = None):
     return _gen()
 
 
-def _inject_mocks(mock_session_log: Any, mock_registry: Any):
-    """Inject mock looplet.session, looplet.loop, looplet.tools into sys.modules."""
-    # Mock looplet.session
-    mock_session_mod = MagicMock()
-    mock_session_mod.SessionLog.return_value = mock_session_log
-
-    # Mock looplet.tools
-    mock_tools_mod = MagicMock()
-    mock_tools_mod.BaseToolRegistry.return_value = _make_mock_registry([])
-
-    # _clone_tools_excluding needs ToolSpec and BaseToolRegistry
-    mock_new_registry = _make_mock_registry([])
-    mock_new_registry._tools = {}
-    mock_tools_mod.BaseToolRegistry.return_value = mock_new_registry
-
-    mock_tool_spec_cls = MagicMock(side_effect=lambda **kw: MagicMock(**kw))
-    mock_tools_mod.ToolSpec = mock_tool_spec_cls
-
-    # Mock looplet.loop
-    mock_loop_mod = MagicMock()
-
-    return {
-        "looplet.session": mock_session_mod,
-        "looplet.tools": mock_tools_mod,
-        "looplet.loop": mock_loop_mod,
-    }
-
-
 # ── _MinimalState tests ────────────────────────────────────────────
 
 

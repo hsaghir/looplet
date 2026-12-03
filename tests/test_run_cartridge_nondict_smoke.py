@@ -59,7 +59,6 @@ def _patch_runtime(monkeypatch) -> None:
     ]
     monkeypatch.setenv("OPENAI_MODEL", "mock-model")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")
-    monkeypatch.setattr(factory_commands, "_check_env", lambda: 0)
     monkeypatch.setattr(
         factory_commands,
         "_build_backend",
@@ -255,7 +254,6 @@ def test_run_cartridge_json_without_trace_reports_null(monkeypatch, capsys):
 def test_run_cartridge_json_reports_budget_exhaustion(monkeypatch, capsys):
     monkeypatch.setenv("OPENAI_MODEL", "mock-model")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")
-    monkeypatch.setattr(factory_commands, "_check_env", lambda: 0)
     monkeypatch.setattr(
         factory_commands,
         "_build_backend",

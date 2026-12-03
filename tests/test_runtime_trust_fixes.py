@@ -24,8 +24,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import textwrap
-import time
 from pathlib import Path
 
 import pytest
@@ -165,14 +165,13 @@ def test_workspace_reload_after_seconds_still_works(tmp_path: Path) -> None:
     (ws / "tools" / "stamp" / "tool.yaml").write_text(
         "name: stamp\ndescription: x.\nparameters: {}\n"
     )
-    (ws / "tools" / "stamp" / "execute.py").write_text(
-        "def execute(ctx) -> dict:\n    return {'version': 1}\n"
-    )
+    stamp_execute = ws / "tools" / "stamp" / "execute.py"
+    stamp_execute.write_text("def execute(ctx) -> dict:\n    return {'version': 1}\n")
+    before_ns = stamp_execute.stat().st_mtime_ns
     cartridge_to_preset(str(ws), strict=True)
-    time.sleep(1.1)
-    (ws / "tools" / "stamp" / "execute.py").write_text(
-        "def execute(ctx) -> dict:\n    return {'version': 2}\n"
-    )
+    stamp_execute.write_text("def execute(ctx) -> dict:\n    return {'version': 2}\n")
+    after_ns = before_ns + 2_000_000_000
+    os.utime(stamp_execute, ns=(after_ns, after_ns))
     preset = cartridge_to_preset(str(ws), strict=True)
     out = preset.tools.dispatch(ToolCall(tool="stamp", args={}, reasoning="x", call_id="1")).data
     assert (out or {}).get("version") == 2

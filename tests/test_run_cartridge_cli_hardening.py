@@ -41,7 +41,6 @@ def _args(
 
 def _patch_backend(monkeypatch: pytest.MonkeyPatch, responses: list[str]) -> None:
     monkeypatch.setenv("OPENAI_MODEL", "mock-model")
-    monkeypatch.setattr(factory_commands, "_check_env", lambda: 0)
     monkeypatch.setattr(
         factory_commands,
         "_build_backend",

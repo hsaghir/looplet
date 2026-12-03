@@ -133,6 +133,3 @@ class ApprovalHook:
             self._pending.description,
         )
         return HookDecision(stop="waiting_for_approval")
-
-    def should_stop(self, state: AgentState, step_num: int, new_entities: int) -> bool:
-        return False

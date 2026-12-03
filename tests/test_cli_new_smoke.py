@@ -1232,7 +1232,7 @@ def test_cli_accepts_provider_defaults(environment: dict[str, str]) -> None:
     from looplet.cli import factory_commands
 
     with patch.dict(os.environ, environment, clear=True):
-        assert factory_commands._check_env() == 0
+        assert factory_commands._build_backend() is not None
 
 
 def test_new_offline_scaffolds_without_backend(tmp_path, monkeypatch, capsys) -> None:
@@ -1476,7 +1476,6 @@ def _patch_new_runtime(
         )
 
     monkeypatch.setenv("OPENAI_MODEL", "mock-model")
-    monkeypatch.setattr(factory_commands, "_check_env", lambda: 0)
     monkeypatch.setattr(factory_commands, "_build_backend", lambda: MockLLMBackend([]))
     monkeypatch.setattr(factory_commands, "_factory_workspace_path", lambda: tmp_path)
     monkeypatch.setattr(looplet, "cartridge_to_preset", fake_load)

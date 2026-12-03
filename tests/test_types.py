@@ -417,3 +417,86 @@ class TestExports:
         from looplet.types import AgentState
 
         assert AgentState is not None
+
+
+class TestStepFormattingAndDictKeys:
+    @staticmethod
+    def _step(data: object, *, tool: str = "t") -> Any:
+        from looplet.types import Step, ToolCall, ToolResult
+
+        return Step(
+            number=3,
+            tool_call=ToolCall(tool=tool, args={}, reasoning=""),
+            tool_result=ToolResult(
+                tool=tool,
+                args_summary="path=/x",
+                data=data,
+                duration_ms=0.0,
+            ),
+        )
+
+    def test_single_list_value_shows_list_length(self) -> None:
+        out = self._step({"files": ["a.txt", "b.txt", "c.txt"]}, tool="list_files").pretty()
+        assert "3 files" in out
+        assert "1 keys" not in out
+
+    def test_multiple_lists_falls_back_to_key_count(self) -> None:
+        out = self._step({"files": ["a"], "errors": ["x"]}, tool="list_files").pretty()
+        assert "2 keys" in out
+
+    def test_non_list_dict_still_shows_key_count(self) -> None:
+        out = self._step({"name": "Alice", "age": 30}, tool="list_files").pretty()
+        assert "2 keys" in out
+
+    def test_needs_approval_surfaces_in_pretty(self) -> None:
+        out = self._step(
+            {"needs_approval": True, "approval_description": "Delete /tmp/x?"}
+        ).pretty()
+        assert "⏸ awaiting approval" in out
+        assert "Delete /tmp/x?" in out
+
+    def test_approval_without_description(self) -> None:
+        assert "⏸ awaiting approval" in self._step({"needs_approval": True}).pretty()
+
+    def test_approval_description_is_truncated(self) -> None:
+        out = self._step({"needs_approval": True, "approval_description": "x" * 200}).pretty()
+        assert "⏸ awaiting approval" in out
+        assert len(out) < 250
+
+    def test_single_string_value_dict(self) -> None:
+        out = self._step({"answer": "hello world"}).pretty()
+        assert "answer: hello world" in out
+        assert "1 keys" not in out
+
+    def test_single_int_value_dict(self) -> None:
+        assert "count: 42" in self._step({"count": 42}).pretty()
+
+    def test_single_long_string_is_truncated(self) -> None:
+        out = self._step({"answer": "x" * 200}).pretty()
+        assert "answer: " in out
+        assert "..." in out
+
+    def test_two_scalar_keys_still_shows_key_count(self) -> None:
+        assert "2 keys" in self._step({"answer": "hi", "meta": "there"}).pretty()
+
+    def test_summary_dict_with_total_key(self) -> None:
+        s = self._step({"total": 42, "rows": [1, 2]}, tool="q").summary()
+        assert "42" in s and "?" not in s
+
+    def test_summary_dict_without_total_shows_preview(self) -> None:
+        s = self._step({"hits": 5, "results": ["a", "b"]}, tool="search").summary()
+        assert "hits: 5" in s and "results: (2)" in s and "?" not in s
+
+    def test_summary_dict_single_scalar(self) -> None:
+        assert "result: 99" in self._step({"result": 99}, tool="calc").summary()
+
+    def test_summary_large_dict_truncated(self) -> None:
+        assert "10 keys" in self._step({f"key_{i}": i for i in range(10)}).summary()
+
+    def test_summary_empty_dict(self) -> None:
+        assert "?" not in self._step({}).summary()
+
+    def test_to_dict_uses_tool_call_and_tool_result_keys(self) -> None:
+        d = self._step([], tool="search").to_dict()
+        assert "tool_call" in d and "tool_result" in d
+        assert "call" not in d and "result" not in d

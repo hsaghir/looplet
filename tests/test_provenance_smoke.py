@@ -2304,3 +2304,27 @@ class TestDataclassSmoke:
         d = t.to_dict()
         assert d["run_id"] == "abc"
         assert d["step_count"] == 0
+
+    def test_trajectory_task_and_auto_save_on_loop_end(self, tmp_path):
+        class FakeState:
+            task = {"description": "hello"}
+            steps = []
+
+        rec = TrajectoryRecorder(output_dir=tmp_path)
+        rec.pre_loop(FakeState(), None, None)
+        assert rec.trajectory.task == {"description": "hello"}
+        assert rec.trajectory.to_dict()["task"] == {"description": "hello"}
+        rec.on_loop_end(None, None, None, None)
+        data = json.loads((tmp_path / "trajectory.json").read_text())
+        assert "run_id" in data
+
+    def test_step_record_to_dict_matches_step_keys(self):
+        sr = StepRecord(
+            step_num=1,
+            timestamp=0,
+            duration_ms=0,
+            pretty="",
+            tool_call={"tool": "x"},
+            tool_result={"tool": "x"},
+        )
+        assert {"tool_call", "tool_result"} <= set(sr.to_dict().keys())

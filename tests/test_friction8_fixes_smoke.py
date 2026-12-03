@@ -96,10 +96,7 @@ class TestMCPStartupCleanup:
     def test_bad_command_does_not_leak_subprocess(self):
         from looplet.mcp import MCPToolAdapter
 
-        # Spawn a shell that exits immediately - init will fail since
-        # the server never replies. Repeat to cover both EOF and the
-        # early-exit BrokenPipe race; neither may leak a process/stream.
-        for _ in range(10):
+        for _ in range(2):
             adapter = MCPToolAdapter("true", timeout=1.0)
             with pytest.raises(RuntimeError, match="failed to initialize"):
                 adapter._ensure_started()

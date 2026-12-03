@@ -43,7 +43,7 @@ def _summarise_preset(preset: Any) -> dict[str, Any]:
         (
             {
                 "name": name,
-                "requires": list(getattr(preset.tools._tools[name], "requires", []) or []),  # type: ignore[attr-defined]
+                "requires": list(getattr(preset.tools.tool_specs[name], "requires", []) or []),
             }
             for name in preset.tools.tool_names
         ),

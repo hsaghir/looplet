@@ -539,3 +539,28 @@ class TestDefaultSummarizer:
         from looplet.conversation import default_summarizer
 
         assert callable(default_summarizer)
+
+
+class TestCompactBoundaryMarking:
+    def test_compact_creates_and_preserves_boundaries_when_messages_dropped(self):
+        from looplet.conversation import Conversation, Message, MessageRole
+
+        c = Conversation()
+        c.append(Message(role=MessageRole.USER, content="hi"))
+        c.compact(keep_recent=2)
+        assert len(c.find_compaction_boundaries()) == 0
+
+        for i in range(6):
+            c.append(Message(role=MessageRole.USER, content=f"q{i}"))
+            c.append(Message(role=MessageRole.ASSISTANT, content=f"a{i}"))
+        c.compact(keep_recent=2)
+        boundaries = c.find_compaction_boundaries()
+        assert len(boundaries) == 1
+        assert boundaries[0].metadata["kind"] == "compaction_boundary"
+        assert "dropped_message_count" in boundaries[0].metadata
+
+        for i in range(10, 15):
+            c.append(Message(role=MessageRole.USER, content=f"q{i}"))
+            c.append(Message(role=MessageRole.ASSISTANT, content=f"a{i}"))
+        c.compact(keep_recent=2)
+        assert len(c.find_compaction_boundaries()) == 2

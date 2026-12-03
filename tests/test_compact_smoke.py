@@ -156,3 +156,14 @@ class TestLoopIntegration:
 
         cfg = LoopConfig(compact_service=TruncateCompact())
         assert cfg.compact_service is not None
+
+
+class TestCompactOutcomeCompacted:
+    def test_compacted_property(self):
+        assert CompactOutcome(reason="test", messages_before=20, messages_after=8).compacted is True
+        assert (
+            CompactOutcome(reason="test", messages_before=10, messages_after=10).compacted is False
+        )
+        assert CompactOutcome(reason="prune", extra={"cleared": 5}).compacted is True
+        assert CompactOutcome(reason="prune", extra={"cleared": 0}).compacted is False
+        assert CompactOutcome(reason="unknown").compacted is False

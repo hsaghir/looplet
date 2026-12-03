@@ -339,3 +339,32 @@ def test_default_registry_actions_have_messages():
         action = registry.attempt_recovery(scenario, {})
         assert action is not None
         assert isinstance(action.message, str)
+
+
+def test_recovery_registry_overwrite_warns_and_has_recipe_distinguishes_exhausted(caplog):
+    import logging
+
+    def _recipe(scenario: FailureScenario) -> RecoveryRecipe:
+        return RecoveryRecipe(
+            scenario=scenario,
+            handler=lambda ctx: RecoveryAction(action_type="retry"),
+            max_attempts=2,
+        )
+
+    reg = RecoveryRegistry()
+    assert not reg.has_recipe(FailureScenario.TOOL_ERROR)
+    with caplog.at_level(logging.WARNING, logger="looplet.recovery"):
+        reg.register(_recipe(FailureScenario.PARSE_ERROR))
+    assert not any("already registered" in rec.message for rec in caplog.records)
+
+    with caplog.at_level(logging.WARNING, logger="looplet.recovery"):
+        reg.register(_recipe(FailureScenario.PARSE_ERROR))
+    assert any("already registered" in rec.message for rec in caplog.records)
+
+    reg.register(_recipe(FailureScenario.TOOL_ERROR))
+    assert reg.has_recipe(FailureScenario.TOOL_ERROR)
+    for _ in range(2):
+        assert reg.attempt_recovery(FailureScenario.TOOL_ERROR, {}) is not None
+    assert reg.attempt_recovery(FailureScenario.TOOL_ERROR, {}) is None
+    assert reg.has_recipe(FailureScenario.TOOL_ERROR)
+    assert not reg.has_recipe(FailureScenario.LLM_ERROR)

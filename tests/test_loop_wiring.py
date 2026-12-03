@@ -1103,3 +1103,50 @@ def test_loop_works_without_new_params():
     reg = _make_registry()
     steps = list(composable_loop(llm, tools=reg, config=LoopConfig(), state=state))
     assert any(s.tool_call.tool == "done" for s in steps)
+
+
+def test_loop_skips_kw_only_bind_and_calls_positional_bind() -> None:
+    import json
+
+    from looplet import DefaultState, LoopConfig, composable_loop, tool, tools_from
+    from looplet.testing import MockLLMBackend
+
+    kw_calls: list[dict] = []
+    pos_calls: list[object] = []
+
+    class HookWithKwOnlyBind:
+        def bind(self, *, my_resource):
+            kw_calls.append({"my_resource": my_resource})
+
+    class HookWithPositionalBind:
+        def bind(self, loop_ctx):
+            pos_calls.append(loop_ctx)
+
+    @tool
+    def noop() -> dict:
+        return {"ok": True}
+
+    tools = tools_from([noop], include_done=True, done_parameters={"summary": "x"})
+    llm = MockLLMBackend(
+        responses=[
+            json.dumps({"tool": "noop", "args": {}, "reasoning": "", "call_id": "1"}),
+            json.dumps(
+                {"tool": "done", "args": {"summary": "ok"}, "reasoning": "", "call_id": "2"}
+            ),
+        ]
+    )
+    steps = list(
+        composable_loop(
+            llm=llm,
+            tools=tools,
+            state=DefaultState(max_steps=3),
+            config=LoopConfig(max_steps=3),
+            hooks=[HookWithKwOnlyBind(), HookWithPositionalBind()],
+            task={"goal": "test"},
+        )
+    )
+    assert [s.tool_call.tool for s in steps] == ["noop", "done"]
+    assert kw_calls == []
+    assert len(pos_calls) == 1
+    ctx = pos_calls[0]
+    assert hasattr(ctx, "tools") and hasattr(ctx, "config") and hasattr(ctx, "state")

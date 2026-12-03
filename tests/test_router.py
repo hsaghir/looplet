@@ -967,3 +967,30 @@ def test_routing_llm_backend_passes_kwargs():
     backend = RoutingLLMBackend(router=router)
     backend.generate("prompt", max_tokens=300, temperature=0.8)
     assert llm.calls[0]["max_tokens"] == 300
+
+
+def test_router_cost_tracker_positional_and_counts_tool_schemas():
+    class _CapturingBackend:
+        def generate(self, prompt, **kwargs):
+            return "x"
+
+        def generate_with_tools(self, prompt, tools, **kwargs):
+            return [{"type": "text", "text": "ok"}]
+
+    assert CostTracker(_CapturingBackend(), cost_per_1k_input=0.003, cost_per_1k_output=0.015)
+    with pytest.raises(TypeError, match="backend"):
+        CostTracker()  # type: ignore[call-arg]
+
+    bare = CostTracker(_CapturingBackend(), cost_per_1k_input=1.0, cost_per_1k_output=0.0)
+    bare.generate_with_tools("hello world", tools=[], system_prompt="sys")  # type: ignore[attr-defined]
+    with_tools = CostTracker(_CapturingBackend(), cost_per_1k_input=1.0, cost_per_1k_output=0.0)
+    big_schema = [
+        {
+            "name": f"tool_{i}",
+            "description": "lorem ipsum dolor sit amet consectetur adipiscing elit",
+            "parameters": {"x": "int", "y": "str", "z": "bool"},
+        }
+        for i in range(5)
+    ]
+    with_tools.generate_with_tools("hello world", tools=big_schema, system_prompt="sys")  # type: ignore[attr-defined]
+    assert with_tools.total_input_tokens - bare.total_input_tokens >= 10

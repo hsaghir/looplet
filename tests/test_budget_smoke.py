@@ -906,3 +906,40 @@ class TestLoopIntegration:
             )
         )
         assert _CountingCompact.calls >= 1
+
+
+def test_budget_telemetry_estimates_seeded_conversation() -> None:
+    from looplet import BaseToolRegistry, DefaultState, LoopConfig, composable_loop
+    from looplet.budget import BudgetTelemetry
+    from looplet.conversation import Conversation, Message
+    from looplet.testing import MockLLMBackend
+    from looplet.tools import ToolSpec
+
+    reg = BaseToolRegistry()
+    reg.register(
+        ToolSpec(
+            name="done",
+            description="Finish",
+            parameters={"answer": "str"},
+            execute=lambda *, answer: {"answer": answer},
+        )
+    )
+    budget = ContextBudget(context_window=1000, warning_at=600, error_at=800, compact_buffer=50)
+    telem = BudgetTelemetry(budget)
+    conv = Conversation()
+    conv.append(Message(role="user", content="x" * 2000))
+    list(
+        composable_loop(
+            llm=MockLLMBackend(
+                responses=['{"tool":"done","args":{"answer":"ok"},"reasoning":"r"}']
+            ),
+            tools=reg,
+            state=DefaultState(max_steps=3),
+            config=LoopConfig(max_steps=3),
+            task={},
+            conversation=conv,
+            hooks=[telem],
+        )
+    )
+    assert telem.samples
+    assert telem.samples[0][2] > 100

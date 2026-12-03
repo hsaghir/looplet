@@ -1425,3 +1425,155 @@ def test_truncate_tool_result_no_persist_when_dir_unset() -> None:
     result = truncate_tool_result(big)
     # No persistence keys.
     assert "persisted_output_path" not in (result or {})
+
+
+class TestLoopConfigContextWindowOverrides:
+    def test_context_window_steps_and_total_chars_overrides(self) -> None:
+        import json
+
+        from looplet import (
+            DefaultState,
+            LoopConfig,
+            MockLLMBackend,
+            composable_loop,
+            tool,
+            tools_from,
+        )
+        from looplet.context_budget import (
+            _CONTEXT_WINDOW_STEPS_OVERRIDE,
+            get_context_window_steps,
+            get_context_window_total_chars,
+        )
+
+        assert _CONTEXT_WINDOW_STEPS_OVERRIDE.get() is None
+        seen_steps: list[int] = []
+        seen_totals: list[int] = []
+
+        @tool
+        def probe() -> dict:
+            seen_steps.append(get_context_window_steps())
+            seen_totals.append(get_context_window_total_chars())
+            return {"ok": True}
+
+        tools = tools_from([probe], include_done=True, done_parameters={"summary": "x"})
+        llm = MockLLMBackend(
+            responses=[
+                json.dumps({"tool": "probe", "args": {}, "reasoning": "", "call_id": "1"}),
+                json.dumps(
+                    {"tool": "done", "args": {"summary": "ok"}, "reasoning": "", "call_id": "2"}
+                ),
+            ]
+        )
+        cfg = LoopConfig(
+            max_steps=5,
+            context_window_steps=42,
+            context_window_total_chars=12345,
+        )
+        list(
+            composable_loop(
+                llm=llm,
+                tools=tools,
+                state=DefaultState(max_steps=5),
+                config=cfg,
+                hooks=[],
+                task={"goal": "test"},
+            )
+        )
+        assert seen_steps == [42]
+        assert seen_totals == [12345]
+        assert _CONTEXT_WINDOW_STEPS_OVERRIDE.get() is None
+
+    @pytest.mark.parametrize("limit", [99, 499])
+    def test_context_inline_per_step_chars_override(self, limit: int) -> None:
+        import json
+
+        from looplet import (
+            DefaultState,
+            LoopConfig,
+            MockLLMBackend,
+            composable_loop,
+            tool,
+            tools_from,
+        )
+        from looplet.context_budget import get_context_inline_per_step_chars
+        from looplet.scaffolding import ContextOverflowError
+
+        captured: list[int] = []
+
+        @tool
+        def probe() -> dict:
+            captured.append(get_context_inline_per_step_chars())
+            return {"ok": True}
+
+        tools = tools_from([probe], include_done=True, done_parameters={"summary": "x"})
+        llm = MockLLMBackend(
+            responses=[
+                json.dumps({"tool": "probe", "args": {}, "reasoning": "", "call_id": "1"}),
+                json.dumps(
+                    {"tool": "done", "args": {"summary": "ok"}, "reasoning": "", "call_id": "2"}
+                ),
+            ]
+        )
+        execution = composable_loop(
+            llm=llm,
+            tools=tools,
+            state=DefaultState(max_steps=5),
+            config=LoopConfig(max_steps=5, context_inline_per_step_chars=limit),
+            hooks=[],
+            task={"goal": "x"},
+        )
+        if limit == 99:
+            with pytest.raises(ContextOverflowError, match="control envelope"):
+                list(execution)
+        else:
+            list(execution)
+        assert captured == [limit]
+
+    @pytest.mark.filterwarnings("ignore::DeprecationWarning")
+    def test_context_window_steps_round_trips_via_runtime_yaml(self, tmp_path: Path) -> None:
+        from looplet import cartridge_to_preset
+
+        root = tmp_path / "x.cartridge"
+        root.mkdir()
+        (root / "cartridge.json").write_text('{"name": "x", "schema_version": 2}\n')
+        (root / "config.yaml").write_text("max_steps: 5\n")
+        (root / "runtime.yaml").write_text(
+            "context_window_steps: 25\ncontext_window_total_chars: 50000\n"
+        )
+        (root / "prompts").mkdir()
+        (root / "prompts" / "system.md").write_text("test")
+        done = root / "tools" / "done"
+        done.mkdir(parents=True)
+        (done / "tool.yaml").write_text(
+            "name: done\ndescription: done\nparameters:\n  summary: { type: string }\n"
+        )
+        (done / "execute.py").write_text(
+            "def execute(ctx, *, summary):\n    return {'summary': summary}\n"
+        )
+        preset = cartridge_to_preset(str(root), strict=True)
+        assert preset.config.context_window_steps == 25
+        assert preset.config.context_window_total_chars == 50000
+        assert preset.config.context_inline_per_step_chars is None
+
+    def test_default_state_context_summary_uses_overridden_window(self) -> None:
+        from looplet.context_budget import _CONTEXT_WINDOW_STEPS_OVERRIDE
+        from looplet.types import DefaultState, Step, ToolCall, ToolResult
+
+        state = DefaultState(max_steps=20)
+        for i in range(10):
+            state.steps.append(
+                Step(
+                    number=i + 1,
+                    tool_call=ToolCall(tool="t", args={"i": i}, reasoning="", call_id=str(i)),
+                    tool_result=ToolResult(
+                        tool="t", args_summary=f"i={i}", data={"i": i}, error=None
+                    ),
+                )
+            )
+        assert "i=0" not in state.context_summary()
+        token = _CONTEXT_WINDOW_STEPS_OVERRIDE.set(10)
+        try:
+            summary_wide = state.context_summary()
+        finally:
+            _CONTEXT_WINDOW_STEPS_OVERRIDE.reset(token)
+        assert "i=0" in summary_wide

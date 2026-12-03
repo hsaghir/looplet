@@ -720,30 +720,41 @@ def _extract_usage_counts(usage: Any) -> dict[str, int]:
     """Extract normalized token counts from looplet or provider usage shapes."""
     if usage is None:
         return {}
+    from looplet.cost import extract_usage  # noqa: PLC0415
 
-    def _pick(*keys: str) -> int | None:
+    def _has_any(*keys: str) -> bool:
         for key in keys:
             raw = usage.get(key) if isinstance(usage, Mapping) else getattr(usage, key, None)
             if raw is not None and not isinstance(raw, bool):
                 try:
-                    return int(raw)
+                    int(raw)
+                    return True
                 except (TypeError, ValueError):
                     continue
-        return None
+        return False
 
+    normalized = extract_usage({"usage": usage})
     out: dict[str, int] = {}
-    in_tok = _pick("input", "input_tokens", "prompt_tokens")
-    out_tok = _pick("output", "output_tokens", "completion_tokens")
-    cache_read = _pick("cache_read", "cache_read_input_tokens")
-    cache_write = _pick("cache_write", "cache_creation_input_tokens")
-    if in_tok is not None:
-        out["input"] = in_tok
-    if out_tok is not None:
-        out["output"] = out_tok
-    if cache_read is not None and cache_read > 0:
-        out["cache_read"] = cache_read
-    if cache_write is not None and cache_write > 0:
-        out["cache_write"] = cache_write
+    if (
+        _has_any("input", "input_tokens", "prompt_tokens", "prompt_token_count")
+        or normalized["input"] > 0
+    ):
+        out["input"] = normalized["input"]
+    if (
+        _has_any(
+            "output",
+            "output_tokens",
+            "completion_tokens",
+            "response_token_count",
+            "candidates_token_count",
+        )
+        or normalized["output"] > 0
+    ):
+        out["output"] = normalized["output"]
+    if normalized["cache_read"] > 0:
+        out["cache_read"] = normalized["cache_read"]
+    if normalized["cache_write"] > 0:
+        out["cache_write"] = normalized["cache_write"]
     return out
 
 

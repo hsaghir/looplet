@@ -31,6 +31,10 @@ from typing import Any, TextIO
 
 from looplet.bundled import bundled_cartridge_path
 from looplet.cli import (
+    _bold,
+    _dim,
+    _green,
+    _red,
     add_backend_options,
     add_completion_options,
     add_run_options,
@@ -38,22 +42,6 @@ from looplet.cli import (
     completion_payload,
     execution_output,
 )
-
-
-def _bold(s: str) -> str:
-    return f"\033[1m{s}\033[0m" if sys.stdout.isatty() else s
-
-
-def _green(s: str) -> str:
-    return f"\033[32m{s}\033[0m" if sys.stdout.isatty() else s
-
-
-def _dim(s: str) -> str:
-    return f"\033[2m{s}\033[0m" if sys.stdout.isatty() else s
-
-
-def _red(s: str) -> str:
-    return f"\033[31m{s}\033[0m" if sys.stdout.isatty() else s
 
 
 def _build_backend(*, model: str | None = None, base_url: str | None = None):

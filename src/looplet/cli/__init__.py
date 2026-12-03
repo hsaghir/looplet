@@ -133,3 +133,27 @@ def completion_payload(
 def completion_exit_code(result: RunResult, *, require_completed: bool = True) -> int:
     """Fail incomplete CLI runs unless the caller explicitly permits a stop."""
     return int(result.failed or (require_completed and not result.completed))
+
+
+def _ansi(code: str, s: str) -> str:
+    return f"\033[{code}m{s}\033[0m" if sys.stdout.isatty() else s
+
+
+def _bold(s: str) -> str:
+    return _ansi("1", s)
+
+
+def _dim(s: str) -> str:
+    return _ansi("2", s)
+
+
+def _red(s: str) -> str:
+    return _ansi("31", s)
+
+
+def _green(s: str) -> str:
+    return _ansi("32", s)
+
+
+def _yellow(s: str) -> str:
+    return _ansi("33", s)

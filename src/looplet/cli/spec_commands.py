@@ -33,28 +33,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-# ── shared helpers ───────────────────────────────────────────────
-
-
-def _bold(s: str) -> str:
-    return f"\033[1m{s}\033[0m" if sys.stdout.isatty() else s
-
-
-def _green(s: str) -> str:
-    return f"\033[32m{s}\033[0m" if sys.stdout.isatty() else s
-
-
-def _red(s: str) -> str:
-    return f"\033[31m{s}\033[0m" if sys.stdout.isatty() else s
-
-
-def _dim(s: str) -> str:
-    return f"\033[2m{s}\033[0m" if sys.stdout.isatty() else s
-
-
-def _yellow(s: str) -> str:
-    return f"\033[33m{s}\033[0m" if sys.stdout.isatty() else s
-
+from looplet.cli import _bold, _dim, _green, _red, _yellow
 
 # ── conform ──────────────────────────────────────────────────────
 

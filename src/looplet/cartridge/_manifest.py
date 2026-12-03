@@ -233,12 +233,14 @@ class Cartridge:
                 f"(or {CartridgeLayout.WORKSPACE_JSON}); is this a Cartridge directory?"
             )
         meta = _read_manifest_data(root)
+        raw_language = meta.get("language", "python")
+        assert isinstance(raw_language, str)
         return cls(
             path=root,
             name=str(meta.get("name", root.name)),
             description=str(meta.get("description", "")),
             schema_version=int(meta.get("schema_version", SCHEMA_VERSION)),
-            language=_read_manifest_language(root),
+            language=raw_language.strip().lower(),
             version=str(meta.get("version", "")),
             metadata=dict(meta.get("metadata", {})),
             compatibility=CartridgeCompatibility.from_dict(meta.get("compatibility")),

@@ -413,7 +413,7 @@ def _write_preset_to_cartridge(
         # Re-write config.yaml to include the new memory_sources entries.
         # Apply the same contract/runtime split as the initial write so
         # we don't accidentally re-introduce runtime keys into config.yaml.
-        runtime_keys = CartridgeLayout.RUNTIME_TIER_FIELDS
+        runtime_keys = CartridgeLayout.RUNTIME_TIER_FIELDS | CartridgeLayout.RUNTIME_TIER_OVERRIDES
         contract_payload = {k: v for k, v in serialized_cfg.items() if k not in runtime_keys}
         (root / CartridgeLayout.CONFIG_YAML).write_text(
             _dump_yaml(contract_payload) + "\n",

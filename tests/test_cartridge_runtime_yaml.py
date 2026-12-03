@@ -377,3 +377,35 @@ def test_no_ask_rules_means_no_handler_required(tmp_path: Path) -> None:
     )
     # Should not raise.
     cartridge_to_preset(tmp_path)
+
+
+def test_tool_render_hints_stay_in_runtime_yaml_with_memory_refs(tmp_path: Path) -> None:
+    """Re-writing config.yaml for memory_sources @refs must keep tool_render_hints in runtime.yaml."""
+    from dataclasses import replace
+
+    from looplet import preset_to_cartridge
+    from looplet.memory import CallableMemorySource
+
+    original = tmp_path / "original"
+    original.mkdir()
+    _write_minimal_cartridge(
+        original,
+        config_text="max_steps: 4\ndone_tool: done\n",
+        runtime_text="tool_render_hints:\n  done:\n    preview: 10\n",
+    )
+    (original / "resources").mkdir()
+    (original / "resources" / "note.py").write_text(
+        "def build(runtime=None):\n    return lambda _state=None: 'remembered'\n"
+    )
+    with cartridge_to_preset(original) as preset:
+        preset.config = replace(
+            preset.config,
+            memory_sources=[CallableMemorySource(preset.resources["note"])],
+        )
+        exported = tmp_path / "exported"
+        preset_to_cartridge(preset, exported)
+
+    assert "tool_render_hints:" not in (exported / "config.yaml").read_text()
+    assert "tool_render_hints:" in (exported / "runtime.yaml").read_text()
+    with cartridge_to_preset(exported, strict=True) as reloaded:
+        assert reloaded.tools.tool_specs["done"].render == {"preview": 10}

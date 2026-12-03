@@ -8,7 +8,7 @@ import logging
 import sys
 import threading
 from contextvars import ContextVar
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from looplet.backend_contract import (
     BackendRequestPolicy,
@@ -165,6 +165,73 @@ def _to_anthropic_image_block(block: dict[str, Any]) -> dict[str, Any]:
 # ── OpenAI Backend ───────────────────────────────────────────────
 
 
+def _build_tool_result_payload(result: dict[str, Any]) -> dict[str, Any]:
+    from looplet.result_projection import model_result_payload
+
+    res_meta = result.get("metadata", {}) or {}
+    exec_status = res_meta.get("execution_status")
+    return model_result_payload(
+        result.get("data"),
+        error=result.get("error"),
+        error_kind=result.get("error_kind"),
+        error_retriable=result.get("error_retriable"),
+        execution_status=(exec_status if isinstance(exec_status, str) and exec_status else None),
+        result_key=result.get("result_key"),
+        warnings=result.get("warnings"),
+        delivery=res_meta.get("model_projection", {}).get("delivery"),
+    )
+
+
+def _register_pending_tool_call(
+    pending: set[str] | dict[str, str],
+    identifier: Any,
+    tool_name: str = "",
+) -> str:
+    if not isinstance(identifier, str) or not identifier or identifier in pending:
+        raise TerminalLLMError(
+            "Invalid provider tool identifier", termination_reason="unsupported_context"
+        )
+    if isinstance(pending, dict):
+        pending[identifier] = tool_name
+    else:
+        pending.add(identifier)
+    return identifier
+
+
+def _iter_history_entries(
+    raw_messages: list[Any],
+    pending: set[str] | dict[str, str],
+) -> Iterator[tuple[str, Any]]:
+    """Walk serialized conversation messages, pairing tool calls/results and enforcing history rules."""
+    for message in raw_messages:
+        content = message.get("content", "")
+        metadata = message.get("metadata", {}) or {}
+        role = message.get("role", "user")
+        result = message.get("tool_result")
+        if result is not None:
+            call_id = result.get("call_id") or metadata.get("tool_call_id")
+            tool_name = str(result.get("tool") or "")
+            payload = _build_tool_result_payload(result)
+            if isinstance(call_id, str) and call_id in pending:
+                resolved_name = pending.pop(call_id) if isinstance(pending, dict) else None
+                if not isinstance(pending, dict):
+                    pending.remove(call_id)
+                yield ("tool_result", (call_id, resolved_name or tool_name, payload))
+            else:
+                if pending:
+                    raise TerminalLLMError(
+                        "Unpaired provider tool result", termination_reason="unsupported_context"
+                    )
+                yield ("unpaired_tool_result", (tool_name, payload))
+            continue
+        if metadata.get("kind") == "compaction_boundary" or role == "system":
+            yield ("prior_context", "[PRIOR CONTEXT, NOT VERIFIED FACTS] " + str(content))
+            continue
+        if role != "user" and metadata.get("origin") not in {"model", "host"}:
+            continue
+        yield ("message", (role, content))
+
+
 def _translate_conversation_slice(
     raw_messages: list[Any],
     messages: list[dict[str, Any]],
@@ -172,70 +239,37 @@ def _translate_conversation_slice(
     *,
     native_blocks: bool,
 ) -> None:
-    from looplet.result_projection import model_result_payload
-
-    for message in raw_messages:
-        content = message.get("content", "")
-        metadata = message.get("metadata", {})
-        role = message["role"]
-        result = message.get("tool_result")
-        if result is not None:
-            call_id = result.get("call_id") or metadata.get("tool_call_id")
-            res_meta = result.get("metadata", {}) or {}
-            exec_status = res_meta.get("execution_status")
-            payload = model_result_payload(
-                result.get("data"),
-                error=result.get("error"),
-                error_kind=result.get("error_kind"),
-                error_retriable=result.get("error_retriable"),
-                execution_status=(
-                    exec_status if isinstance(exec_status, str) and exec_status else None
-                ),
-                result_key=result.get("result_key"),
-                warnings=result.get("warnings"),
-                delivery=res_meta.get("model_projection", {}).get("delivery"),
-            )
+    for kind, value in _iter_history_entries(raw_messages, pending):
+        if kind == "tool_result":
+            call_id, _tool_name, payload = value
             rendered = json.dumps(payload, ensure_ascii=False)
-            if call_id in pending:
-                pending.remove(call_id)
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "tool_result", "tool_use_id": call_id, "content": rendered}
-                        ],
-                    }
-                    if native_blocks
-                    else {"role": "tool", "tool_call_id": call_id, "content": rendered}
-                )
-            else:
-                if pending:
-                    raise TerminalLLMError(
-                        "Unpaired provider tool result", termination_reason="unsupported_context"
-                    )
-                messages.append(
-                    {"role": "user", "content": f"[TOOL RESULT {result['tool']}] {rendered}"}
-                )
-            continue
-        if metadata.get("kind") == "compaction_boundary" or role == "system":
             messages.append(
-                {"role": "user", "content": "[PRIOR CONTEXT, NOT VERIFIED FACTS] " + str(content)}
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": call_id, "content": rendered}
+                    ],
+                }
+                if native_blocks
+                else {"role": "tool", "tool_call_id": call_id, "content": rendered}
             )
             continue
-        if role != "user" and metadata.get("origin") not in {"model", "host"}:
+        if kind == "unpaired_tool_result":
+            tool_name, payload = value
+            rendered = json.dumps(payload, ensure_ascii=False)
+            messages.append({"role": "user", "content": f"[TOOL RESULT {tool_name}] {rendered}"})
             continue
+        if kind == "prior_context":
+            messages.append({"role": "user", "content": value})
+            continue
+        role, content = value
         if isinstance(content, str):
             messages.append({"role": role, "content": content})
             continue
         blocks = [{"type": block["kind"], **block["data"]} for block in content]
         calls = [block for block in blocks if block.get("type") == "tool_use"]
         for call in calls:
-            identifier = call.get("id")
-            if not isinstance(identifier, str) or not identifier or identifier in pending:
-                raise TerminalLLMError(
-                    "Invalid provider tool identifier", termination_reason="unsupported_context"
-                )
-            pending.add(identifier)
+            _register_pending_tool_call(pending, call.get("id"))
         if native_blocks:
             normalized_blocks = [
                 _to_anthropic_image_block(b) if b.get("type") == "image" else b for b in blocks

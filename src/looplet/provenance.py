@@ -59,13 +59,6 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any, Callable, Iterator
 from uuid import uuid4
 
-from looplet._backend_contract import (
-    MUTABLE_CAPABILITIES,
-    TerminalLLMError,
-    backend_attribute,
-    invoke_backend,
-    json_snapshot,
-)
 from looplet._storage import DiskBackedList
 from looplet.artifact_compat import (
     _artifact_path,
@@ -76,10 +69,15 @@ from looplet.artifact_compat import (
     write_artifact_descriptor,
 )
 from looplet.backend_contract import (
+    MUTABLE_CAPABILITIES,
+    TerminalLLMError,
     _capture_model_request,
     _ModelRequestCapture,
     _record_request_capture,
     _record_response_capture,
+    backend_attribute,
+    invoke_backend,
+    json_snapshot,
 )
 from looplet.telemetry import Span, Tracer
 
@@ -3094,7 +3092,7 @@ class TrajectoryRecorder:
         tool_result: Any,
         step_num: int,
     ) -> str | None:
-        from looplet._backend_contract import json_snapshot
+        from looplet.backend_contract import json_snapshot
 
         duration_ms = (time.time() - self._step_start_time) * 1000.0
         pretty = ""
@@ -3185,7 +3183,7 @@ class TrajectoryRecorder:
                 )
 
     def on_loop_end(self, state: Any, session_log: Any, context: Any, llm: Any) -> int:
-        from looplet._backend_contract import json_snapshot
+        from looplet.backend_contract import json_snapshot
 
         self.trajectory.ended_at = time.time()
         if session_log is not None and hasattr(session_log, "render"):

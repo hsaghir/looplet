@@ -23,7 +23,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from looplet._backend_contract import json_snapshot
+from looplet.backend_contract import json_snapshot
 from looplet.conversation import ContentBlock, Conversation, Message, MessageRole
 from looplet.session import SessionLog
 from looplet.types import Step, ToolCall, ToolResult

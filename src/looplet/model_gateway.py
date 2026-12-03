@@ -79,6 +79,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from looplet._jsonl_ipc import JsonlLineReader
+from looplet._jsonl_ipc import send_jsonl_line as _send_line
 from looplet.protocol_context import remaining_deadline
 from looplet.types import RunEnvelope
 
@@ -104,41 +106,17 @@ class ModelGatewayError(RuntimeError):
     """Raised when the model-gateway transport breaks or a call fails."""
 
 
-def _send_line(sock: socket.socket, obj: dict[str, Any]) -> None:
-    sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
-
-
-class _LineReader:
+class _LineReader(JsonlLineReader):
     """Buffered line reader over a stream socket (one per connection)."""
 
     def __init__(self, sock: socket.socket, *, max_message_bytes: int = 32 * 1024 * 1024) -> None:
-        self._sock = sock
-        self._buf = b""
-        self._max_message_bytes = max_message_bytes
-
-    def readline(self, *, deadline: float | None = None) -> str | None:
-        while b"\n" not in self._buf:
-            if len(self._buf) > self._max_message_bytes:
-                raise ModelGatewayError("model gateway frame exceeded max_message_bytes")
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise socket.timeout("model gateway response deadline exceeded")
-                timeout = self._sock.gettimeout()
-                self._sock.settimeout(min(timeout, remaining) if timeout is not None else remaining)
-            chunk = self._sock.recv(65536)
-            if not chunk:
-                if self._buf:
-                    if len(self._buf) > self._max_message_bytes:
-                        raise ModelGatewayError("model gateway frame exceeded max_message_bytes")
-                    line, self._buf = self._buf, b""
-                    return line.decode("utf-8")
-                return None
-            self._buf += chunk
-        line, _, self._buf = self._buf.partition(b"\n")
-        if len(line) > self._max_message_bytes:
-            raise ModelGatewayError("model gateway frame exceeded max_message_bytes")
-        return line.decode("utf-8")
+        super().__init__(
+            sock,
+            max_message_bytes=max_message_bytes,
+            error_type=ModelGatewayError,
+            frame_label="model gateway frame",
+            monotonic=lambda: time.monotonic(),
+        )
 
 
 # ── server ────────────────────────────────────────────────────

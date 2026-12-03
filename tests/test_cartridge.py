@@ -3240,3 +3240,11 @@ class TestHookConstructorErrorContext:
         assert "bad_hook" in msg
         # The cfg_yaml path is now part of the error.
         assert "config.yaml" in msg
+
+    def test_yaml_rejects_unsupported_mapping_keys(self) -> None:
+        from looplet.cartridge._layout import CartridgeSerializationError
+        from looplet.cartridge._yaml import _dump_yaml
+
+        for bad_key in ("http:header", "a#b", " leading", "line\u2028break", "tab\tkey"):
+            with pytest.raises(CartridgeSerializationError, match="unsupported workspace YAML key"):
+                _dump_yaml({bad_key: "value"})

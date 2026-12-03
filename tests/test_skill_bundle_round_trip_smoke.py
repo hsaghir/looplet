@@ -344,6 +344,43 @@ def test_package_agent_factory_rejects_entrypoint_outside_bundle(tmp_path):
         )
 
 
+def test_package_agent_factory_refuses_existing_dir_without_overwrite(tmp_path):
+    target = tmp_path / "existing-bundle"
+    target.mkdir()
+    marker = target / "keep.txt"
+    marker.write_text("keep", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="already exists"):
+        package_agent_factory_as_bundle(
+            "tests.fixtures.coder_skill_bundle.looplet:build",
+            target,
+            name="existing",
+            description="Should not overwrite.",
+        )
+    assert marker.read_text(encoding="utf-8") == "keep"
+
+    package_agent_factory_as_bundle(
+        "tests.fixtures.coder_skill_bundle.looplet:build",
+        target,
+        name="existing",
+        description="Replaced cleanly.",
+        overwrite=True,
+    )
+    assert not marker.exists()
+    assert load_skill_bundle(target).skill.description == "Replaced cleanly."
+
+
+def test_package_agent_factory_rejects_skill_md_entrypoint(tmp_path):
+    with pytest.raises(ValueError, match="SKILL.md"):
+        package_agent_factory_as_bundle(
+            "tests.fixtures.coder_skill_bundle.looplet:build",
+            tmp_path / "clobber",
+            name="clobber",
+            description="Cannot clobber SKILL.md.",
+            entrypoint="SKILL.md",
+        )
+
+
 def test_wrap_claude_skill_rejects_nested_output_directory(tmp_path):
     claude_skill = tmp_path / "claude-skill"
     claude_skill.mkdir()

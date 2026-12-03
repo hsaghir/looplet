@@ -579,3 +579,36 @@ def test_otel_hardening_bool_validation_no_redirect_and_no_symlink(tmp_path: Pat
         with pytest.raises(OSError):
             file_exporter.export_spans([span])
         assert real_file.read_text(encoding="utf-8") == "do-not-overwrite\n"
+
+
+def test_otel_genai_hook_propagates_conversation_id_to_child_spans() -> None:
+    @tool
+    def ping() -> dict[str, bool]:
+        """Ping."""
+        return {"pong": True}
+
+    exporter = InMemoryOTLPExporter()
+    hook = OTelGenAIHook(
+        exporter,
+        agent_name="conv-agent",
+        model_name="test-model",
+        conversation_id="conv-child-1",
+    )
+    tools = tools_from([ping], include_done=True, done_parameters={"answer": "Answer"})
+    llm = MockLLMBackend(
+        responses=[
+            '{"tool": "ping", "args": {}}',
+            '{"tool": "done", "args": {"answer": "done"}}',
+        ]
+    )
+    res = run_result(
+        llm,
+        task="propagate conversation id",
+        tools=tools,
+        config=LoopConfig(max_steps=4, use_native_tools=False),
+        hooks=[hook],
+    )
+    assert res.completed is True
+    assert len(exporter.spans) >= 3
+    for span in exporter.spans:
+        assert span.attributes.get("gen_ai.conversation.id") == "conv-child-1"

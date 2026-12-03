@@ -69,7 +69,7 @@ _HOOK_SLOT_EFFECTS = {
     "post_llm_response": _MODEL_FIELDS,
     "pre_compact": frozenset({"stop"}),
     "post_compact": frozenset({"rewrite_thread"}),
-    "session_start": frozenset(),
+    "session_start": frozenset({"additional_context"}),
     "tool_progress": frozenset(),
     "hook_decision": frozenset(),
     "done_accepted": frozenset(),

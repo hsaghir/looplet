@@ -809,6 +809,7 @@ class OTelGenAIHook:
         self._lock = threading.RLock()
         self._trace_id: str | None = None
         self._tracestate: str | None = None
+        self._resolved_conversation_id: str | None = None
         self._root_span: OTLPSpan | None = None
         self._root_token: Token[TraceContext | None] | None = None
         self._llm_span: OTLPSpan | None = None
@@ -819,6 +820,13 @@ class OTelGenAIHook:
         self._subagent_spans: dict[str, OTLPSpan] = {}
         self._finished_spans: list[OTLPSpan] = []
         self._pending_metrics: list[dict[str, Any]] = []
+        self._in_loop: bool = False
+
+    def pre_loop(self, state: Any, session_log: Any, context: Any, tools: Any = None) -> None:
+        """Mark hook as loop-managed so sibling STOP hooks still observe TRACEPARENT."""
+        del state, session_log, context, tools
+        with self._lock:
+            self._in_loop = True
 
     @property
     def trace_id(self) -> str | None:
@@ -870,8 +878,9 @@ class OTelGenAIHook:
         conv_id = self._conversation_id
         if conv_id is None and payload is not None and isinstance(payload.run_envelope, dict):
             conv_id = payload.run_envelope.get("run_id") or payload.run_envelope.get("session_id")
-        if conv_id:
-            attrs["gen_ai.conversation.id"] = str(conv_id)
+        self._resolved_conversation_id: str | None = str(conv_id) if conv_id else None
+        if self._resolved_conversation_id:
+            attrs["gen_ai.conversation.id"] = self._resolved_conversation_id
         span = OTLPSpan(
             trace_id=self._trace_id,
             span_id=span_id,
@@ -938,6 +947,8 @@ class OTelGenAIHook:
             }
             if self._provider_name:
                 attrs["gen_ai.provider.name"] = self._provider_name
+            if self._resolved_conversation_id:
+                attrs["gen_ai.conversation.id"] = self._resolved_conversation_id
             if payload.model_turn_id:
                 attrs["looplet.model_turn_id"] = payload.model_turn_id
             if self._capture_prompts and payload.prompt:
@@ -977,6 +988,8 @@ class OTelGenAIHook:
                 "gen_ai.tool.name": str(tool_name),
                 "looplet.step_num": payload.step_num,
             }
+            if self._resolved_conversation_id:
+                attrs["gen_ai.conversation.id"] = self._resolved_conversation_id
             if call_id:
                 attrs["gen_ai.tool.call.id"] = str(call_id)
             if self._capture_tool_args and tc is not None:
@@ -1265,21 +1278,27 @@ class OTelGenAIHook:
                     root.attributes["looplet.step_count"] = len(steps)
             self._finished_spans.append(root)
             self._root_span = None
+        if not self._in_loop:
+            self._reset_root_trace_context()
+        self.flush()
+
+    def _reset_root_trace_context(self) -> None:
         if self._root_token is not None:
             try:
                 reset_trace_context(self._root_token)
             except ValueError:
                 set_trace_context(None)
             self._root_token = None
-        self.flush()
 
     def on_loop_end(self, state: Any, session_log: Any, context: Any, llm: Any) -> int:
-        """Safety-net flush if the loop terminated before emitting ``STOP``."""
+        """Safety-net flush and root trace context cleanup after all STOP hooks finish."""
         del state, session_log, context, llm
         try:
             with self._lock:
+                self._in_loop = False
                 if self._root_span is not None or self._finished_spans or self._pending_metrics:
                     self._finalize(None)
+                self._reset_root_trace_context()
         except Exception as exc:  # noqa: BLE001
             logger.warning("OTelGenAIHook on_loop_end error: %s", type(exc).__name__)
         return 0

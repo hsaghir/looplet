@@ -192,3 +192,23 @@ class TestConversationIntegration:
 
         assert len(conv.messages) == 1
         assert len(forked.messages) == 2
+
+    def test_conversation_visible_on_state_during_pre_loop(self):
+        captured: dict = {}
+
+        class _Spy:
+            def pre_loop(self, state, session_log, context):
+                captured["conv"] = getattr(state, "conversation", None)
+
+        conv = Conversation()
+        list(
+            composable_loop(
+                llm=_ScriptedLLM(['{"tool": "done", "args": {}}']),
+                tools=_make_registry(),
+                config=LoopConfig(max_steps=3, done_tool="done", use_native_tools=False),
+                state=_SimpleState(),
+                conversation=conv,
+                hooks=[_Spy()],
+            )
+        )
+        assert captured["conv"] is conv

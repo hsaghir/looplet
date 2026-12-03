@@ -1385,3 +1385,22 @@ class TestCacheBreakpointWiring:
             for method in ("generate", "generate_with_tools"):
                 sig = inspect.signature(getattr(cls, method))
                 assert "cache_breakpoints" in sig.parameters, f"{cls.__name__}.{method}"
+
+
+class TestOpenAIConvenienceKwargs:
+    def test_openai_and_async_no_args_delegate_to_sdk_clients(self):
+        pytest.importorskip("openai")
+        from unittest.mock import patch
+
+        with patch("openai.OpenAI") as sync_ctor:
+            OpenAIBackend()
+            sync_ctor.assert_called_once_with()
+        with patch("openai.AsyncOpenAI") as async_ctor:
+            AsyncOpenAIBackend()
+            async_ctor.assert_called_once_with()
+
+    def test_openai_base_url_creates_client_with_default_model(self):
+        pytest.importorskip("openai")
+        llm = OpenAIBackend(base_url="http://localhost:9999/v1", api_key="test")
+        assert llm._client is not None
+        assert llm._model == "gpt-4o"

@@ -1673,3 +1673,60 @@ class TestExports:
         from looplet.tools import register_think_tool
 
         assert register_think_tool is not None
+
+
+class TestSummarizeArgsAndRegistration:
+    def test_summarize_args_dict_formats(self) -> None:
+        from looplet.tools import _summarize_args_dict
+
+        assert _summarize_args_dict({}) == ""
+        assert _summarize_args_dict({"cmd": "ls"}) == "cmd=ls"
+        assert _summarize_args_dict({"a": 1, "b": "x"}) == "a=1, b=x"
+        long_out = _summarize_args_dict({"cmd": "x" * 100})
+        assert long_out.startswith("cmd=") and "..." in long_out and len(long_out) < 70
+
+    def test_unknown_tool_uses_kv_format(self) -> None:
+        from looplet.tools import BaseToolRegistry, ToolSpec
+        from looplet.types import ToolCall
+
+        reg = BaseToolRegistry()
+        reg.register(ToolSpec(name="known", description="d", parameters={}, execute=lambda: {}))
+        result = reg.dispatch(ToolCall(tool="nope", args={"cmd": "ls /tmp"}, reasoning=""))
+        assert result.error is not None
+        assert result.args_summary == "cmd=ls /tmp"
+        assert "{" not in result.args_summary
+
+    def test_duplicate_name_logs_warning_and_same_identity_is_silent(self, caplog) -> None:
+        import logging
+
+        from looplet.tools import BaseToolRegistry, ToolSpec
+
+        reg = BaseToolRegistry()
+        spec = ToolSpec(name="bash", description="v1", parameters={}, execute=lambda: None)
+        with caplog.at_level(logging.WARNING, logger="looplet.tools"):
+            reg.register(spec)
+        assert not any("already registered" in rec.message for rec in caplog.records)
+
+        with caplog.at_level(logging.WARNING, logger="looplet.tools"):
+            reg.register(spec)
+        assert not any("already registered" in rec.message for rec in caplog.records)
+
+        with caplog.at_level(logging.WARNING, logger="looplet.tools"):
+            reg.register(
+                ToolSpec(name="bash", description="v2", parameters={}, execute=lambda: None)
+            )
+        assert any("already registered" in rec.message for rec in caplog.records)
+
+    def test_register_done_tool_defaults_custom_and_dispatch(self) -> None:
+        from looplet.tools import BaseToolRegistry, register_done_tool
+        from looplet.types import ToolCall
+
+        reg = BaseToolRegistry()
+        register_done_tool(reg)
+        assert "done" in reg.tool_specs and reg.tool_specs["done"].description
+        result = reg.dispatch(ToolCall(tool="done", args={"summary": "all good"}, reasoning="r"))
+        assert result.data == {"status": "completed", "summary": "all good"}
+
+        custom = BaseToolRegistry()
+        register_done_tool(custom, name="finish")
+        assert "finish" in custom.tool_specs and "done" not in custom.tool_specs

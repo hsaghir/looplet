@@ -424,3 +424,22 @@ class TestNoDomainSpecificCode:
         import looplet.subagent as mod
 
         assert "alert" not in inspect.signature(mod.run_sub_loop).parameters
+
+
+def test_clone_tools_excluding_typo_warns_and_preserves_parent_tools(caplog) -> None:
+    import logging
+
+    parent = BaseToolRegistry()
+    parent.register(ToolSpec(name="finalize", description="d", parameters={}, execute=lambda: None))
+    parent.register(ToolSpec(name="search", description="d", parameters={}, execute=lambda: None))
+
+    with caplog.at_level(logging.WARNING, logger="looplet.subagent"):
+        sub = clone_tools_excluding(parent, ["finish"])
+    assert any("not registered on the parent" in rec.message for rec in caplog.records)
+    assert "finalize" in sub.tool_specs and "search" in sub.tool_specs
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="looplet.subagent"):
+        clean = clone_tools_excluding(parent, ["finalize"])
+    assert not any("not registered on the parent" in rec.message for rec in caplog.records)
+    assert "finalize" not in clean.tool_specs and "search" in clean.tool_specs

@@ -278,3 +278,44 @@ class TestSkillActivation:
         assert "PDF Processing Guide" not in llm.prompts[1]
         assert "=== ACTIVE SKILLS ===" in llm.prompts[2]
         assert "PDF Processing Guide" in llm.prompts[2]
+
+
+class TestInstallSkills:
+    @staticmethod
+    def _spec(name: str) -> ToolSpec:
+        return ToolSpec(name=name, description=f"{name} tool", parameters={}, execute=lambda: {})
+
+    def test_install_skills_combines_tools_instructions_and_memory(self) -> None:
+        from looplet import LoopConfig, install_skills
+        from looplet.memory import StaticMemorySource
+
+        reg = BaseToolRegistry()
+        mem_a = StaticMemorySource("memA")
+        mem_b = StaticMemorySource("memB")
+        existing = StaticMemorySource("existing")
+        a = Skill(name="a", tools=[self._spec("alpha")], instructions="A inst", memory=mem_a)
+        b = Skill(name="b", tools=[self._spec("beta")], instructions="B inst", memory=mem_b)
+        c = Skill(name="c", tools=[])
+
+        out = install_skills(
+            [a, b, c],
+            reg,
+            base_system_prompt="BASE",
+            base_memory_sources=[existing],
+        )
+        assert set(reg.tool_names) == {"alpha", "beta"}
+        assert out["system_prompt"].startswith("BASE")
+        assert "A inst\n\nB inst" in out["system_prompt"]
+        assert out["memory_sources"] == [existing, mem_a, mem_b]
+        cfg = LoopConfig(max_steps=5, **out)
+        assert cfg.system_prompt.startswith("BASE")
+        assert len(cfg.memory_sources) == 3
+
+    def test_install_skills_empty_and_no_instructions(self) -> None:
+        from looplet import install_skills
+
+        reg = BaseToolRegistry()
+        assert install_skills([], reg) == {"system_prompt": "", "memory_sources": []}
+        assert (
+            install_skills([Skill(name="a", tools=[self._spec("x")])], reg)["system_prompt"] == ""
+        )

@@ -354,3 +354,28 @@ class TestRequiredArgAdmission:
         assert r1.error is not None and "url" in r1.error
         r2 = reg.dispatch(ToolCall(tool="fetch", args={"url": "http://x"}))
         assert r2.error is None
+
+    def test_missing_arg_shows_provided_args_and_handles_empty_args(self) -> None:
+        from looplet import register_done_tool
+
+        reg = BaseToolRegistry()
+        reg.register(
+            ToolSpec(
+                name="bash",
+                description="Run a command",
+                parameters={"command": "str"},
+                execute=lambda *, command: {"ok": True},
+            )
+        )
+        r_wrong = reg.dispatch(ToolCall(tool="bash", args={"cmd": "ls"}, reasoning="r"))
+        assert r_wrong.error is not None
+        assert "provided" in r_wrong.error.lower() or "cmd" in r_wrong.error
+
+        register_done_tool(reg)
+        r_done = reg.dispatch(ToolCall(tool="done", args={"answer": "all done"}, reasoning="r"))
+        assert r_done.error is not None
+        assert "answer" in r_done.error or "provided" in r_done.error.lower()
+
+        r_empty = reg.dispatch(ToolCall(tool="bash", args={}, reasoning="r"))
+        assert r_empty.error is not None
+        assert "provided" in r_empty.error.lower() or "[]" in r_empty.error

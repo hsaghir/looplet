@@ -3248,3 +3248,156 @@ class TestHookConstructorErrorContext:
         for bad_key in ("http:header", "a#b", " leading", "line\u2028break", "tab\tkey"):
             with pytest.raises(CartridgeSerializationError, match="unsupported workspace YAML key"):
                 _dump_yaml({bad_key: "value"})
+
+
+class TestCartridgeValidationAndCollisions:
+    @staticmethod
+    def _minimal_cartridge(root: Path, *, extra_config: str = "") -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "cartridge.json").write_text('{"name": "x", "schema_version": 2}\n')
+        (root / "config.yaml").write_text(f"max_steps: 5\n{extra_config}")
+        (root / "prompts").mkdir(exist_ok=True)
+        (root / "prompts" / "system.md").write_text("you are a tester.")
+        done = root / "tools" / "done"
+        done.mkdir(parents=True, exist_ok=True)
+        (done / "tool.yaml").write_text(
+            "name: done\ndescription: done\nparameters:\n  summary: { type: string }\n"
+        )
+        (done / "execute.py").write_text(
+            "def execute(ctx, *, summary):\n    return {'summary': summary}\n"
+        )
+        return root
+
+    def test_unknown_top_level_config_key_strict_vs_loose(self, tmp_path: Path, caplog) -> None:
+        import logging
+
+        from looplet.cartridge import CartridgeSerializationError, cartridge_to_preset
+
+        strict_root = self._minimal_cartridge(
+            tmp_path / "strict.cartridge", extra_config="temprature: 0.5\n"
+        )
+        with pytest.raises(
+            CartridgeSerializationError, match="(?i)unknown top-level key.*temprature"
+        ):
+            cartridge_to_preset(str(strict_root), strict=True)
+
+        loose_root = self._minimal_cartridge(
+            tmp_path / "loose.cartridge", extra_config="bogus_key: 1\n"
+        )
+        with caplog.at_level(logging.WARNING, logger="looplet.cartridge"):
+            cartridge_to_preset(str(loose_root), strict=False)
+        assert any("bogus_key" in r.getMessage() for r in caplog.records)
+
+    def test_top_level_output_schema_strict_vs_loose(self, tmp_path: Path, caplog) -> None:
+        import logging
+
+        from looplet.cartridge import CartridgeSerializationError, cartridge_to_preset
+
+        extra = (
+            "output_schema:\n"
+            "  type: object\n"
+            "  required: [summary]\n"
+            "  properties:\n"
+            "    summary: { type: string }\n"
+        )
+        strict_root = self._minimal_cartridge(tmp_path / "s.cartridge", extra_config=extra)
+        with pytest.raises(CartridgeSerializationError) as exc_info:
+            cartridge_to_preset(str(strict_root), strict=True)
+        assert "output_schema" in str(exc_info.value) and "tools/done" in str(exc_info.value)
+
+        loose_root = self._minimal_cartridge(tmp_path / "l.cartridge", extra_config=extra)
+        with caplog.at_level(logging.WARNING, logger="looplet.cartridge"):
+            preset = cartridge_to_preset(str(loose_root), strict=False)
+        assert any("output_schema" in r.getMessage() for r in caplog.records)
+        assert preset.config.output_schema is None
+
+    def test_output_schema_validates_primary_done_tool(self, tmp_path: Path) -> None:
+        from looplet import MockLLMBackend, composable_loop
+        from looplet.cartridge import cartridge_to_preset
+
+        root = tmp_path / "primary.cartridge"
+        root.mkdir()
+        (root / "cartridge.json").write_text('{"name": "x", "schema_version": 2}\n')
+        (root / "config.yaml").write_text("max_steps: 5\ndone_tool: resolve\n")
+        (root / "prompts").mkdir()
+        (root / "prompts" / "system.md").write_text("test")
+        resolve_dir = root / "tools" / "resolve"
+        resolve_dir.mkdir(parents=True)
+        (resolve_dir / "tool.yaml").write_text(
+            "name: resolve\n"
+            "description: resolve\n"
+            "parameters:\n"
+            "  draft: { type: string }\n"
+            "output_schema:\n"
+            "  type: object\n"
+            "  required: [draft, evidence]\n"
+            "  properties:\n"
+            "    draft: { type: string }\n"
+            "    evidence: { type: array }\n"
+        )
+        (resolve_dir / "execute.py").write_text(
+            "def execute(ctx, *, draft): return {'draft': draft}\n"
+        )
+        llm = MockLLMBackend(
+            responses=[
+                json.dumps(
+                    {"tool": "resolve", "args": {"draft": "hello"}, "reasoning": "", "call_id": "1"}
+                ),
+                json.dumps(
+                    {
+                        "tool": "resolve",
+                        "args": {"draft": "hello", "evidence": []},
+                        "reasoning": "",
+                        "call_id": "2",
+                    }
+                ),
+            ]
+        )
+        preset = cartridge_to_preset(str(root), strict=True)
+        steps = list(
+            composable_loop(
+                llm=llm,
+                tools=preset.tools,
+                state=preset.state,
+                config=preset.config,
+                hooks=preset.hooks,
+                task={"goal": "test"},
+            )
+        )
+        assert len(steps) >= 1
+        assert (
+            steps[0].tool_result.error is not None
+            and "schema" in steps[0].tool_result.error.lower()
+        )
+
+    def test_single_file_multi_file_tool_collision_and_clean_load(
+        self, tmp_path: Path, caplog
+    ) -> None:
+        import logging
+
+        from looplet.cartridge import CartridgeSerializationError, cartridge_to_preset
+
+        root = self._minimal_cartridge(tmp_path / "collide.cartridge")
+        tools = root / "tools"
+        (tools / "foo.py").write_text(
+            '__name__ = "foo"\n__description__ = "foo"\n'
+            "__parameters__ = {}\n\n"
+            "def execute(ctx): return {'from_single_file': True}\n"
+        )
+        (tools / "foo").mkdir()
+
+        with pytest.raises(CartridgeSerializationError, match="(?i)collision.*foo"):
+            cartridge_to_preset(str(root), strict=True)
+
+        with caplog.at_level(logging.WARNING, logger="looplet.cartridge"):
+            preset = cartridge_to_preset(str(root), strict=False)
+        assert any(
+            "collision" in r.getMessage().lower() and "foo" in r.getMessage()
+            for r in caplog.records
+        )
+        spec = preset.tools.tool_specs["foo"]
+        assert spec.execute(type("Ctx", (), {"resources": {}})()) == {"from_single_file": True}
+
+        (tools / "foo").rmdir()
+        clean = cartridge_to_preset(str(root), strict=True)
+        assert "foo" in clean.tools.tool_names and "done" in clean.tools.tool_names

@@ -600,6 +600,25 @@ class TestDoneValidatorProtocol:
         validator = SimpleDoneValidator(required_fields=["summary"])
         assert isinstance(validator, DoneValidator)
 
+
+def test_validating_batch_error_uses_kv_formatting() -> None:
+    from looplet.tools import ToolSpec
+
+    reg = ValidatingToolRegistry()
+    schema = OutputSchema(fields={"n": FieldSpec(name="n", field_type="int", required=True)})
+    reg.register_with_schema(
+        ToolSpec(
+            name="square",
+            description="square",
+            parameters={"n": "int"},
+            execute=lambda *, n: {"sq": n * n},
+        ),
+        schema,
+    )
+    result = reg.dispatch_batch([ToolCall(tool="square", args={"n": "oops"}, reasoning="r")])[0]
+    assert result.error is not None
+    assert result.args_summary == "n=oops"
+
     def test_protocol_has_validate_done_method(self) -> None:
         validator = SimpleDoneValidator(required_fields=[])
         assert hasattr(validator, "validate_done")

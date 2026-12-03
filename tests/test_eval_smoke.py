@@ -1356,3 +1356,52 @@ def test_run_cartridge_evals_cleans_up_sandbox_when_llm_factory_fails(tmp_path) 
         evals_mod.tempfile.mkdtemp = orig_mkdtemp
         for path in created_sandboxes:
             shutil.rmtree(path, ignore_errors=True)
+
+
+def test_eval_hook_captures_task_from_state() -> None:
+    from looplet import BaseToolRegistry, DefaultState, LoopConfig, composable_loop
+    from looplet.testing import MockLLMBackend
+    from looplet.tools import ToolSpec
+
+    reg = BaseToolRegistry()
+    reg.register(
+        ToolSpec(
+            name="done",
+            description="Finish",
+            parameters={"answer": "str"},
+            execute=lambda *, answer: {"answer": answer},
+        )
+    )
+    captured: dict = {}
+
+    def eval_task_is_visible(ctx: EvalContext) -> bool:
+        captured["task"] = ctx.task
+        return bool(ctx.task)
+
+    hook = EvalHook(evaluators=[eval_task_is_visible])
+    list(
+        composable_loop(
+            llm=MockLLMBackend(
+                responses=['{"tool":"done","args":{"answer":"ok"},"reasoning":"r"}']
+            ),
+            tools=reg,
+            state=DefaultState(max_steps=3),
+            config=LoopConfig(max_steps=3),
+            task={"description": "add 1+2", "id": "t1"},
+            hooks=[hook],
+        )
+    )
+    assert captured["task"].get("description") == "add 1+2"
+    assert hook.results[0].score == 1.0
+
+
+def test_eval_result_passed_score_and_labels() -> None:
+    assert EvalResult(score=0.8).passed is True
+    assert EvalResult(score=0.5).passed is True
+    assert EvalResult(score=0.3).passed is False
+    assert EvalResult(label="pass").passed is True
+    assert EvalResult(label="Pass").passed is True
+    assert EvalResult(label="correct").passed is True
+    assert EvalResult(label="fail").passed is False
+    assert EvalResult().passed is False
+    assert EvalResult(score=0.1, label="pass").passed is False

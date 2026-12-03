@@ -461,3 +461,48 @@ class TestMetricsHook:
         reconstructed = Span.from_dict(saved["spans"][0])
         assert reconstructed.name == recorder.trajectory.spans[0].name
         assert reconstructed.span_id == recorder.trajectory.spans[0].span_id
+
+
+def test_metrics_and_tracing_hooks_capture_done_step() -> None:
+    from looplet import BaseToolRegistry, DefaultState, LoopConfig, composable_loop
+    from looplet.testing import MockLLMBackend
+    from looplet.tools import ToolSpec
+
+    reg = BaseToolRegistry()
+    reg.register(
+        ToolSpec(
+            name="add",
+            description="Add",
+            parameters={"a": "int", "b": "int"},
+            execute=lambda *, a, b: {"sum": a + b},
+        )
+    )
+    reg.register(
+        ToolSpec(
+            name="done",
+            description="Finish",
+            parameters={"answer": "str"},
+            execute=lambda *, answer: {"answer": answer},
+        )
+    )
+    responses = [
+        '{"tool":"add","args":{"a":1,"b":2},"reasoning":"r"}',
+        '{"tool":"done","args":{"answer":"ok"},"reasoning":"r"}',
+    ]
+    collector = MetricsCollector()
+    tracer = Tracer()
+    steps = list(
+        composable_loop(
+            llm=MockLLMBackend(responses=responses),
+            tools=reg,
+            state=DefaultState(max_steps=5),
+            hooks=[MetricsHook(collector), TracingHook(tracer)],
+            config=LoopConfig(max_steps=5),
+        )
+    )
+    assert len(steps) == 2
+    assert collector.total_steps == 2
+    assert collector.tool_call_histogram.get("done") == 1
+    assert collector.tool_call_histogram.get("add") == 1
+    assert len(tracer.root_spans) == 1
+    assert len(tracer.root_spans[0].children) == 2

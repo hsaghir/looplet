@@ -381,3 +381,91 @@ def test_streaming_hook_should_stop_returns_false():
     state = MagicMock()
     result = hook.should_stop(state, step_num=1, new_entities=0)
     assert result is False
+
+
+class TestEndToEndStreamingEvents:
+    @staticmethod
+    def _tools():
+        from looplet import BaseToolRegistry
+        from looplet.tools import ToolSpec
+
+        reg = BaseToolRegistry()
+        reg.register(
+            ToolSpec(
+                name="add",
+                description="Add",
+                parameters={"a": "int", "b": "int"},
+                execute=lambda *, a, b: {"sum": a + b},
+            )
+        )
+        reg.register(
+            ToolSpec(
+                name="done",
+                description="Finish",
+                parameters={"answer": "str"},
+                execute=lambda *, answer: {"answer": answer},
+            )
+        )
+        return reg
+
+    def _run_collect(self, usage: dict[str, object] | None = None) -> list[Event]:
+        from looplet import DefaultState, LoopConfig, composable_loop
+        from looplet.testing import MockLLMBackend
+
+        events: list[Event] = []
+        llm = MockLLMBackend(
+            responses=[
+                '{"tool":"add","args":{"a":1,"b":2},"reasoning":"r"}',
+                '{"tool":"done","args":{"answer":"ok"},"reasoning":"r"}',
+            ]
+        )
+        if usage is not None:
+            setattr(llm, "last_usage", usage)
+        list(
+            composable_loop(
+                llm=llm,
+                tools=self._tools(),
+                state=DefaultState(max_steps=5),
+                config=LoopConfig(max_steps=5),
+                stream=CallbackEmitter(events.append),
+            )
+        )
+        return events
+
+    def test_loop_bracketed_and_step_dispatch_events_fire(self):
+        events = self._run_collect()
+        assert isinstance(events[0], LoopStartEvent)
+        assert isinstance(events[-1], LoopEndEvent)
+        assert len([e for e in events if isinstance(e, LLMCallStartEvent)]) == 2
+        ends = [e for e in events if isinstance(e, LLMCallEndEvent)]
+        assert len(ends) == 2 and all(e.usage == {} for e in ends)
+        dispatched = [e for e in events if isinstance(e, ToolDispatchEvent)]
+        resulted = [e for e in events if isinstance(e, ToolResultEvent)]
+        assert len(dispatched) == len(resulted) == 2
+        assert {e.tool_name for e in resulted} == {"add", "done"}
+        assert len([e for e in events if isinstance(e, StepStartEvent)]) == 2
+        assert len([e for e in events if isinstance(e, StepEndEvent)]) == 2
+
+    def test_direct_and_hook_stream_expose_only_public_usage(self):
+        from looplet import DefaultState, LoopConfig, composable_loop
+        from looplet.testing import MockLLMBackend
+
+        events = self._run_collect({"input": 14, "output": 6, "cache_read": 2, "secret": "private"})
+        ends = [event for event in events if isinstance(event, LLMCallEndEvent)]
+        assert len(ends) == 2
+        assert all(event.usage == {"input": 14, "output": 6, "cache_read": 2} for event in ends)
+
+        hook_events: list[Event] = []
+        backend = MockLLMBackend(responses=['{"tool":"done","args":{"answer":"ok"}}'])
+        setattr(backend, "last_usage", {"input": 12, "output": 3, "secret": "private"})
+        list(
+            composable_loop(
+                llm=backend,
+                tools=self._tools(),
+                state=DefaultState(max_steps=1),
+                config=LoopConfig(max_steps=1),
+                hooks=[StreamingHook(CallbackEmitter(hook_events.append))],
+            )
+        )
+        ended = [event for event in hook_events if isinstance(event, LLMCallEndEvent)]
+        assert len(ended) == 1 and ended[0].usage == {"input": 12, "output": 3}

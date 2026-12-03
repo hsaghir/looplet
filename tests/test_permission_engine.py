@@ -478,3 +478,25 @@ class TestLoopIntegration:
             )
         )
         assert ran == ["ls"]
+
+
+class TestPermissionAuditStripsDunderArgs:
+    def test_denial_entry_excludes_dunder_keys_and_preserves_clean_args(self):
+        engine = PermissionEngine(default=PermissionDecision.DENY)
+        engine.deny("bash", reason="no shell")
+        engine.evaluate(
+            ToolCall(
+                tool="bash",
+                args={"cmd": "ls", "__theory__": "poking around", "__internal": "x"},
+                reasoning="r",
+            )
+        )
+        assert len(engine.denials) == 1
+        assert engine.denials[0]["args"] == {"cmd": "ls"}
+
+        allow_engine = PermissionEngine(default=PermissionDecision.ALLOW)
+        allow_engine.deny("bash")
+        allow_engine.evaluate(
+            ToolCall(tool="bash", args={"cmd": "rm -rf /", "flags": "-y"}, reasoning="r")
+        )
+        assert allow_engine.denials[0]["args"] == {"cmd": "rm -rf /", "flags": "-y"}

@@ -50,6 +50,12 @@ logger = logging.getLogger(__name__)
 
 _LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _SHELL_META_RE = re.compile(r"[|;&$`><\n\r]")
+_ENV_VAR_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _expand_header_env_refs(value: str) -> str:
+    return _ENV_VAR_REF_RE.sub(lambda m: os.environ.get(m.group(1), ""), value)
+
 
 HOOK_EVENT_ALIASES: dict[str, LifecycleEvent] = {
     # Native looplet snake_case names
@@ -192,12 +198,26 @@ def _build_wire_payload(
     *,
     max_payload_bytes: int,
     include_prompt: bool,
+    session_id: str | None = None,
+    agent_name: str | None = None,
+    cwd: str | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "event": payload.event.value,
         "hook_event_name": _STANDARD_EVENT_NAMES.get(payload.event, payload.event.value),
         "step_num": payload.step_num,
     }
+    resolved_session = session_id
+    if not resolved_session and isinstance(payload.run_envelope, Mapping):
+        raw_sid = payload.run_envelope.get("session_id") or payload.run_envelope.get("run_id")
+        if raw_sid:
+            resolved_session = str(raw_sid)
+    if resolved_session:
+        out["session_id"] = resolved_session
+    if agent_name:
+        out["agent_name"] = agent_name
+    if cwd:
+        out["cwd"] = cwd
     if payload.model_turn_id:
         out["model_turn_id"] = payload.model_turn_id
     tc = payload.tool_call
@@ -404,6 +424,8 @@ class _BaseExternalHook:
         max_payload_bytes: int = 65_536,
         max_response_bytes: int = 262_144,
         include_prompt: bool = False,
+        session_id: str | None = None,
+        agent_name: str | None = None,
     ) -> None:
         if (
             isinstance(timeout, bool)
@@ -429,6 +451,8 @@ class _BaseExternalHook:
         self.max_payload_bytes = int(max_payload_bytes)
         self.max_response_bytes = int(max_response_bytes)
         self.include_prompt = bool(include_prompt)
+        self.session_id = str(session_id) if session_id else None
+        self.agent_name = str(agent_name) if agent_name else None
 
     def _matches(self, payload: EventPayload) -> bool:
         if payload.event not in self.events:
@@ -469,6 +493,8 @@ class CommandHook(_BaseExternalHook):
         max_payload_bytes: int = 65_536,
         max_response_bytes: int = 262_144,
         include_prompt: bool = False,
+        session_id: str | None = None,
+        agent_name: str | None = None,
     ) -> None:
         super().__init__(
             events=events,
@@ -478,6 +504,8 @@ class CommandHook(_BaseExternalHook):
             max_payload_bytes=max_payload_bytes,
             max_response_bytes=max_response_bytes,
             include_prompt=include_prompt,
+            session_id=session_id,
+            agent_name=agent_name,
         )
         if isinstance(command, str):
             if not shell:
@@ -519,6 +547,9 @@ class CommandHook(_BaseExternalHook):
             payload,
             max_payload_bytes=self.max_payload_bytes,
             include_prompt=self.include_prompt,
+            session_id=self.session_id,
+            agent_name=self.agent_name,
+            cwd=self.cwd,
         )
         stdin_bytes = (json.dumps(wire, ensure_ascii=False) + "\n").encode("utf-8")
         tool_name = str(wire.get("tool_name") or "")
@@ -673,6 +704,9 @@ class HttpHook(_BaseExternalHook):
         max_payload_bytes: int = 65_536,
         max_response_bytes: int = 262_144,
         include_prompt: bool = False,
+        session_id: str | None = None,
+        agent_name: str | None = None,
+        cwd: str | Path | None = None,
     ) -> None:
         super().__init__(
             events=events,
@@ -682,9 +716,12 @@ class HttpHook(_BaseExternalHook):
             max_payload_bytes=max_payload_bytes,
             max_response_bytes=max_response_bytes,
             include_prompt=include_prompt,
+            session_id=session_id,
+            agent_name=agent_name,
         )
         self.url = _validate_webhook_url(url, allow_insecure_http=allow_insecure_http)
         self._headers = {str(k): str(v) for k, v in (headers or {}).items()}
+        self.cwd = str(cwd) if cwd is not None else None
 
     def on_event(self, payload: EventPayload) -> HookDecision | None:
         if not self._matches(payload):
@@ -693,6 +730,9 @@ class HttpHook(_BaseExternalHook):
             payload,
             max_payload_bytes=self.max_payload_bytes,
             include_prompt=self.include_prompt,
+            session_id=self.session_id,
+            agent_name=self.agent_name,
+            cwd=self.cwd,
         )
         body = json.dumps(wire, ensure_ascii=False).encode("utf-8")
         req_headers = {
@@ -772,6 +812,14 @@ def _build_hook_from_spec(
     timeout = float(raw_timeout)
     fail_closed = bool(spec.get("fail_closed", True))
     include_prompt = bool(spec.get("include_prompt", False))
+    raw_session_id = spec.get("session_id")
+    session_id = (
+        str(raw_session_id) if isinstance(raw_session_id, str) and raw_session_id.strip() else None
+    )
+    raw_agent_name = spec.get("agent_name")
+    agent_name = (
+        str(raw_agent_name) if isinstance(raw_agent_name, str) and raw_agent_name.strip() else None
+    )
 
     if hook_type == "command":
         raw_cmd = spec.get("command")
@@ -819,6 +867,8 @@ def _build_hook_from_spec(
             shell=use_shell,
             fail_closed=fail_closed,
             include_prompt=include_prompt,
+            session_id=session_id,
+            agent_name=agent_name,
         )
 
     if hook_type == "http":
@@ -828,12 +878,20 @@ def _build_hook_from_spec(
         raw_headers = spec.get("headers")
         if raw_headers is not None and not isinstance(raw_headers, Mapping):
             raise ValueError("http hook 'headers' must be an object")
+        http_cwd = spec.get("cwd")
+        resolved_http_cwd = (
+            str(base_dir / http_cwd)
+            if isinstance(http_cwd, str)
+            and base_dir is not None
+            and not Path(http_cwd).is_absolute()
+            else (str(http_cwd) if isinstance(http_cwd, str) and http_cwd.strip() else None)
+        )
         return HttpHook(
             url,
             events=events,
             matcher=matcher,
             headers=(
-                {str(k): str(v) for k, v in raw_headers.items()}
+                {str(k): _expand_header_env_refs(str(v)) for k, v in raw_headers.items()}
                 if raw_headers is not None
                 else None
             ),
@@ -841,6 +899,9 @@ def _build_hook_from_spec(
             allow_insecure_http=allow_insecure_http,
             fail_closed=fail_closed,
             include_prompt=include_prompt,
+            session_id=session_id,
+            agent_name=agent_name,
+            cwd=resolved_http_cwd,
         )
 
     raise ValueError(

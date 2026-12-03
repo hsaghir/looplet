@@ -704,3 +704,130 @@ def test_otel_traceparent_propagates_to_command_hook_and_http_hook(tmp_path: Pat
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_session_start_additional_context_and_header_env_expansion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SessionStart additionalContext lands in step-1 prompt and hooks.json expands ${VAR} headers."""
+    monkeypatch.setenv("TEST_HOOK_BEARER", "secret-token-xyz")
+    received: list[tuple[str | None, dict[str, Any]]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received.append((self.headers.get("Authorization"), body))
+            reply = json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "SessionStart",
+                        "additionalContext": "REMEMBER: prefer structural fixes over band-aids.",
+                    }
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cfg_file = tmp_path / "hooks.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "hooks": {
+                        "SessionStart": [
+                            {
+                                "hooks": [
+                                    {
+                                        "type": "http",
+                                        "url": f"http://127.0.0.1:{port}/hook",
+                                        "headers": {"Authorization": "Bearer ${TEST_HOOK_BEARER}"},
+                                        "session_id": "sess-99",
+                                        "agent_name": "my-looplet-agent",
+                                        "cwd": str(tmp_path),
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        hooks = load_external_hooks(cfg_file)
+        assert len(hooks) == 1
+        tools = tools_from([], include_done=True, done_parameters={"answer": "Answer"})
+        llm = MockLLMBackend(responses=['{"tool": "done", "args": {"answer": "ok"}}'])
+        res = run_result(
+            llm,
+            task="implement feature cleanly",
+            tools=tools,
+            config=LoopConfig(max_steps=3, use_native_tools=False),
+            hooks=hooks,
+        )
+        assert res.completed is True
+        assert len(received) == 1
+        auth_header, wire = received[0]
+        assert auth_header == "Bearer secret-token-xyz"
+        assert wire["session_id"] == "sess-99"
+        assert wire["agent_name"] == "my-looplet-agent"
+        assert wire["cwd"] == str(tmp_path)
+        assert "REMEMBER: prefer structural fixes over band-aids." in llm.last_prompt
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_stop_hook_after_otel_hook_receives_traceparent_and_context_resets_after_loop() -> None:
+    """STOP hooks registered after OTelGenAIHook still observe TRACEPARENT; loop exit cleans it up."""
+    from looplet import InMemoryOTLPExporter, OTelGenAIHook, current_trace_context
+
+    seen_stop_tp: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_stop_tp.append(body.get("traceparent") or self.headers.get("traceparent"))
+            self.send_response(204)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        exporter = InMemoryOTLPExporter()
+        otel_hook = OTelGenAIHook(exporter, agent_name="stop-trace-agent")
+        stop_hook = HttpHook(f"http://127.0.0.1:{port}/stop", events=["Stop"])
+        tools = tools_from([], include_done=True, done_parameters={"answer": "Answer"})
+        llm = MockLLMBackend(responses=['{"tool": "done", "args": {"answer": "ok"}}'])
+        res = run_result(
+            llm,
+            task="verify stop traceparent",
+            tools=tools,
+            config=LoopConfig(max_steps=3, use_native_tools=False),
+            hooks=[otel_hook, stop_hook],
+        )
+        assert res.completed is True
+        assert current_trace_context() is None
+        assert otel_hook.trace_id is not None
+        assert len(seen_stop_tp) == 1
+        assert seen_stop_tp[0] is not None
+        assert otel_hook.trace_id in seen_stop_tp[0]
+    finally:
+        server.shutdown()
+        server.server_close()

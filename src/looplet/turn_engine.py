@@ -2262,7 +2262,7 @@ def run_turn_machine(
                 optional_kwargs={"tools": tools},
             )
 
-    yield from _emit_event_gen(
+    session_start_decisions = yield from _emit_event_gen(
         hooks,
         _LE.SESSION_START,
         state=state,
@@ -2330,7 +2330,9 @@ def run_turn_machine(
     consecutive_parse_failures = 0
     native_policy = NativeToolPolicy(enabled=config.use_native_tools)
     quality_gate_message = ""
-    post_dispatch_parts: list[str] = []
+    post_dispatch_parts: list[str] = [
+        d.additional_context for d in session_start_decisions if d.additional_context
+    ]
     llm_calls = 0
     usage_calls = 0
     done = False

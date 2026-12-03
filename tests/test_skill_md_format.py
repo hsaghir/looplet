@@ -74,3 +74,17 @@ def test_card_carries_path_for_safe_discovery(tmp_path: Path) -> None:
     # Cards expose path + description but not full instruction body.
     assert card.path is not None
     assert "Extract structured data" in card.description
+
+
+def test_frontmatter_preserves_commas_in_quoted_tags() -> None:
+    from looplet.blueprints import _render_skill_markdown
+
+    rendered = _render_skill_markdown(
+        name="analyst",
+        description="Analyze: tables, charts\u2028and more",
+        tags=["data, research", "ml"],
+        entrypoint="looplet.py",
+    )
+    skill = Skill.from_markdown(rendered)
+    assert skill.tags == ["data, research", "ml"]
+    assert skill.description == "Analyze: tables, charts\u2028and more"

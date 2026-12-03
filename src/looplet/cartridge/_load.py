@@ -258,7 +258,7 @@ def _validate_compatibility(compatibility: CartridgeCompatibility, language: str
             )
 
 
-def _validate_supported_manifest(root: Path) -> None:
+def _validate_supported_manifest(root: Path) -> dict[str, Any]:
     """Validate one manifest before resolving or importing its cartridge."""
     try:
         meta = _read_manifest_data(root)
@@ -284,6 +284,7 @@ def _validate_supported_manifest(root: Path) -> None:
             f"that ships a {declared_language!r} loader, or change the "
             f"manifest if the bodies are actually Python."
         )
+    return meta
 
 
 def cartridge_to_preset(
@@ -1451,7 +1452,7 @@ def _workspace_to_preset_inner(
 
     # Manifest validation also runs before inheritance resolution so every
     # ancestor is checked. Revalidate the materialized overlay defensively.
-    _validate_supported_manifest(root)
+    manifest = _validate_supported_manifest(root)
     is_v2 = True
 
     setup_path = root / CartridgeLayout.SETUP_PY
@@ -2036,7 +2037,7 @@ def _workspace_to_preset_inner(
         resources=dict(resources),
         owned_resources=list(load_resources.owned_resources),
     )
-    preset.cartridge_manifest = dict(_read_manifest_data(root))
+    preset.cartridge_manifest = dict(manifest)
     if _mcp_adapters:
         preset.mcp_adapters = list(_mcp_adapters)
     if _state_service_handles:

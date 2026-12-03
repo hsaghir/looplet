@@ -27,6 +27,7 @@ Code Summit 2025: composable skill modules, not monolithic loops.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -496,18 +497,45 @@ def _parse_frontmatter(raw: str) -> dict[str, Any]:
     return metadata
 
 
+def _split_flow_items(inner: str) -> list[str]:
+    items: list[str] = []
+    start = 0
+    in_str: str | None = None
+    escaped = False
+    for i, ch in enumerate(inner):
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_str == '"':
+                escaped = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+        elif ch == ",":
+            items.append(inner[start:i].strip())
+            start = i + 1
+    items.append(inner[start:].strip())
+    return [item for item in items if item]
+
+
 def _parse_scalar(value: str) -> Any:
     if not value:
         return ""
-    if (value.startswith('"') and value.endswith('"')) or (
-        value.startswith("'") and value.endswith("'")
-    ):
+    if value.startswith('"') and value.endswith('"') and len(value) >= 2:
+        try:
+            decoded = json.loads(value)
+        except json.JSONDecodeError:
+            return value[1:-1]
+        return decoded
+    if value.startswith("'") and value.endswith("'") and len(value) >= 2:
         return value[1:-1]
     if value.startswith("[") and value.endswith("]"):
         inner = value[1:-1].strip()
         if not inner:
             return []
-        return [_parse_scalar(part.strip()) for part in inner.split(",")]
+        return [_parse_scalar(part) for part in _split_flow_items(inner)]
     return value
 
 

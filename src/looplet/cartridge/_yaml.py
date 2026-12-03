@@ -32,6 +32,23 @@ _YAML_CACHE_MAX = 256
 # ── helpers: minimal YAML (key: value, lists, nested dicts) ────
 
 
+def _dump_yaml_key(key: Any) -> str:
+    if not isinstance(key, str):
+        raise CartridgeSerializationError(
+            f"cannot serialize non-string key of type {type(key).__name__!r} to workspace YAML"
+        )
+    if (
+        not key
+        or any(ord(c) < 32 or c in ":#'\"\u0085\u2028\u2029" for c in key)
+        or key.strip() != key
+        or key.startswith(("-", "[", "{", "*", "&", "!"))
+    ):
+        raise CartridgeSerializationError(
+            f"cannot serialize unsupported workspace YAML key {key!r}"
+        )
+    return key
+
+
 def _dump_yaml(value: Any, indent: int = 0) -> str:
     """Dependency-free YAML emitter for the JSON subset we need.
 
@@ -79,12 +96,13 @@ def _dump_yaml(value: Any, indent: int = 0) -> str:
             return "{}"
         lines = []
         for key, val in value.items():
+            dumped_key = _dump_yaml_key(key)
             rendered = _dump_yaml(val, indent + 1)
             if isinstance(val, (dict, list)) and rendered not in ("{}", "[]"):
-                lines.append(f"{pad}{key}:")
+                lines.append(f"{pad}{dumped_key}:")
                 lines.append(rendered)
             else:
-                lines.append(f"{pad}{key}: {rendered}")
+                lines.append(f"{pad}{dumped_key}: {rendered}")
         return "\n".join(lines)
     raise CartridgeSerializationError(
         f"cannot serialize value of type {type(value).__name__!r} to workspace YAML"

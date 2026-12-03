@@ -362,6 +362,7 @@ def package_agent_factory_as_bundle(
     tags: Iterable[str] = (),
     instructions: str = "",
     entrypoint: str = "looplet.py",
+    overwrite: bool = False,
 ) -> Path:
     """Package an importable looplet factory as a runnable bundle."""
     if ":" not in factory_ref:
@@ -369,8 +370,14 @@ def package_agent_factory_as_bundle(
     _resolve_factory(factory_ref)
     factory_module = factory_ref.split(":", 1)[0]
     root = Path(out_dir)
-    root.mkdir(parents=True, exist_ok=True)
-    entrypoint_path = _entrypoint_path(root, entrypoint)
+    resolved_root = root.resolve()
+    if (resolved_root.exists() or resolved_root.is_symlink()) and not overwrite:
+        raise ValueError("out_dir already exists; choose a new directory or pass overwrite=True")
+    if resolved_root.parent == resolved_root:
+        raise ValueError("out_dir cannot be the filesystem root")
+    target_entrypoint = _entrypoint_path(resolved_root, entrypoint)
+    if target_entrypoint == (resolved_root / "SKILL.md"):
+        raise ValueError("entrypoint must not overwrite SKILL.md")
     skill_text = _render_skill_markdown(
         name=name,
         description=description,
@@ -379,10 +386,16 @@ def package_agent_factory_as_bundle(
         metadata={"factory": factory_ref, "python_imports": [factory_module]},
         instructions=instructions,
     )
-    (root / "SKILL.md").write_text(skill_text, encoding="utf-8")
-    entrypoint_path.parent.mkdir(parents=True, exist_ok=True)
-    entrypoint_path.write_text(
-        f'''"""Generated looplet bundle wrapper for {factory_ref}."""
+    resolved_root.parent.mkdir(parents=True, exist_ok=True)
+    temp_target = resolved_root.parent / f".{resolved_root.name}.tmp-{uuid.uuid4().hex}"
+    backup_target: Path | None = None
+    try:
+        temp_target.mkdir(parents=True, exist_ok=False)
+        (temp_target / "SKILL.md").write_text(skill_text, encoding="utf-8")
+        staged_entrypoint = _entrypoint_path(temp_target, entrypoint)
+        staged_entrypoint.parent.mkdir(parents=True, exist_ok=True)
+        staged_entrypoint.write_text(
+            f'''"""Generated looplet bundle wrapper for {factory_ref}."""
 
 from __future__ import annotations
 
@@ -401,8 +414,31 @@ def build(runtime: Any):
     """Build the packaged AgentPreset."""
     return _factory()(runtime)
 ''',
-        encoding="utf-8",
-    )
+            encoding="utf-8",
+        )
+        if resolved_root.exists() or resolved_root.is_symlink():
+            backup_target = resolved_root.parent / f".{resolved_root.name}.bak-{uuid.uuid4().hex}"
+            resolved_root.rename(backup_target)
+        try:
+            temp_target.rename(resolved_root)
+        except Exception:
+            if (
+                backup_target is not None
+                and (backup_target.exists() or backup_target.is_symlink())
+                and not resolved_root.exists()
+                and not resolved_root.is_symlink()
+            ):
+                backup_target.rename(resolved_root)
+            raise
+        if backup_target is not None:
+            if backup_target.is_dir() and not backup_target.is_symlink():
+                shutil.rmtree(backup_target, ignore_errors=True)
+            else:
+                backup_target.unlink(missing_ok=True)
+    except Exception:
+        if temp_target.exists():
+            shutil.rmtree(temp_target, ignore_errors=True)
+        raise
     logging.getLogger(__name__).warning(
         "Packaged bundle %s is not self-contained. "
         "Make Python module %s available on the receiving host. "
@@ -741,9 +777,14 @@ def _render_skill_markdown(
     metadata: Mapping[str, Any] | None = None,
     instructions: str = "",
 ) -> str:
-    lines = ["---", f"name: {name}", f"description: {description}", f"entrypoint: {entrypoint}"]
+    lines = [
+        "---",
+        f"name: {_frontmatter_value(name)}",
+        f"description: {_frontmatter_value(description)}",
+        f"entrypoint: {_frontmatter_value(entrypoint)}",
+    ]
     if tags:
-        lines.append("tags: [" + ", ".join(tags) + "]")
+        lines.append("tags: " + _frontmatter_value(tags))
     for key, value in (metadata or {}).items():
         lines.append(f"{key}: {_frontmatter_value(value)}")
     lines.append("---")
@@ -757,5 +798,13 @@ def _frontmatter_value(value: Any) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, list):
-        return "[" + ", ".join(str(item) for item in value) + "]"
-    return str(value)
+        return "[" + ", ".join(_frontmatter_value(item) for item in value) + "]"
+    text = str(value)
+    if (
+        not text
+        or any(ord(ch) < 32 or ch in ",:#'\"\u0085\u2028\u2029" for ch in text)
+        or text.strip() != text
+        or text.startswith(("[", "{"))
+    ):
+        return json.dumps(text)
+    return text

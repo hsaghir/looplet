@@ -15,7 +15,7 @@ def test_package_docstring() -> None:
     import looplet
 
     assert looplet.__doc__ is not None
-    assert "looplet" in looplet.__doc__.lower() or "looplet" in looplet.__doc__.lower()
+    assert "looplet" in looplet.__doc__.lower()
 
 
 def test_mock_llm_backend_no_external_imports(mock_llm) -> None:

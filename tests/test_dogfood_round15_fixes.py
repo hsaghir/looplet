@@ -123,6 +123,6 @@ def test_loop_still_calls_positional_bind_protocol() -> None:
     assert len(received) == 1, (
         "loop must still call hook.bind(loop_ctx) for hooks that follow the original protocol"
     )
-    # The loop_ctx must look right (has tools/config/state).
+    # The loop_ctx must expose tools, config, and state.
     ctx = received[0]
-    assert hasattr(ctx, "tools") or hasattr(ctx, "config") or hasattr(ctx, "state")
+    assert hasattr(ctx, "tools") and hasattr(ctx, "config") and hasattr(ctx, "state")

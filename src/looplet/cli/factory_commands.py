@@ -56,17 +56,6 @@ def _red(s: str) -> str:
     return f"\033[31m{s}\033[0m" if sys.stdout.isatty() else s
 
 
-def _check_env() -> int:
-    """Validate the same provider configuration used by Python and CLI runs."""
-    try:
-        _build_backend()
-    except Exception as exc:
-        print(_red(f"error: {exc}"), file=sys.stderr)
-        print("Run `looplet doctor` to inspect provider configuration.", file=sys.stderr)
-        return 1
-    return 0
-
-
 def _build_backend(*, model: str | None = None, base_url: str | None = None):
     """Construct a backend through the shared CLI resolver."""
     from looplet.cli import build_cli_backend  # noqa: PLC0415

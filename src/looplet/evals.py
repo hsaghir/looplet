@@ -3350,23 +3350,6 @@ def _assess_eval_records(
     return report
 
 
-def _build_eval_summary(
-    *,
-    records: list[EvalRunRecord],
-    grader_manifest: list[dict[str, Any]],
-    threshold: float,
-    output_dir: str | None,
-) -> dict[str, Any]:
-    """Retain the eval-summary v1 wire contract through the shared assessment."""
-    return EvalReport.from_records(
-        records,
-        grader_manifest=grader_manifest,
-        threshold=threshold,
-        output_dir=output_dir,
-        version=_EVAL_SUMMARY_VERSION,
-    ).to_dict()
-
-
 # ── Batch runner ─────────────────────────────────────────────────
 
 

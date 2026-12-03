@@ -616,8 +616,7 @@ async def test_loop_streaming_tool_execution_overlaps_tool_with_stream(
             yield chunks[0]
             if turn_count == 1:
                 yield chunks[1]
-                await asyncio.sleep(0.05)
-                assert tool_started.is_set()
+                assert await asyncio.to_thread(tool_started.wait, 2.0)
 
         return _agen()
 

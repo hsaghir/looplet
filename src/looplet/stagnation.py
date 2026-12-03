@@ -46,7 +46,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Callable, Hashable, Protocol
+from typing import Any, Callable, Hashable
 
 __all__ = [
     "StagnationHook",
@@ -54,10 +54,6 @@ __all__ = [
     "result_fingerprint",
     "result_size_fingerprint",
 ]
-
-
-class _StateLike(Protocol):
-    pass
 
 
 def tool_call_fingerprint(
@@ -88,10 +84,8 @@ def result_size_fingerprint(
     """Fingerprint that also considers the shape of the result.
 
     Includes a coarse content signature alongside the tool+args so
-    that calls returning different-sized results are not treated as
-    identical.  Useful when a tool returns ``{"hits": []}``
-    repeatedly with different args - the args vary but nothing is
-    being learned.
+    that repeated calls with the same arguments returning different-sized
+    results are not treated as identical.
     """
     base = tool_call_fingerprint(state, tool_call, tool_result)
     data = getattr(tool_result, "data", None)

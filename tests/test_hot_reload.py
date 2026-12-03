@@ -46,12 +46,9 @@ def test_detects_edit_to_tool_execute(tmp_path: Path) -> None:
     # mtime resolution can be coarse on some FSes; bump explicitly.
     target = ws / "tools" / "greet" / "execute.py"
     contents = target.read_text()
-    time.sleep(0.01)
+    before_ns = target.stat().st_mtime_ns
     target.write_text(contents + "\n# touched\n")
-    # Make sure the mtime really moved
-    import os
-
-    new_mtime_ns = time.time_ns()
+    new_mtime_ns = max(time.time_ns(), before_ns + 1_000_000_000)
     os.utime(target, ns=(new_mtime_ns, new_mtime_ns))
 
     assert w.changed() is True

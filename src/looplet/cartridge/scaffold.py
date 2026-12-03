@@ -225,7 +225,3 @@ def _write_if_absent(path: Path, content: str) -> None:
 
 
 __all__ = ["scaffold_cartridge"]
-
-
-# Back-compat alias - see SPEC.md "Cartridge aliases" section.
-scaffold_cartridge = scaffold_cartridge

@@ -195,11 +195,6 @@ def _read_manifest_language(root: Path) -> str:
     return val.strip().lower()
 
 
-def _read_manifest_compatibility(root: Path) -> CartridgeCompatibility:
-    """Read optional runtime compatibility metadata."""
-    return CartridgeCompatibility.from_dict(_read_manifest_data(root).get("compatibility"))
-
-
 @dataclass
 class Cartridge:
     """A loaded Cartridge.

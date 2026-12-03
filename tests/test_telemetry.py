@@ -188,7 +188,6 @@ class TestTracer:
     def test_end_span_duration_positive(self) -> None:
         t = Tracer()
         s = t.start_span("op")
-        time.sleep(0.001)
         t.end_span(s)
         assert s.duration_ms is not None
         assert s.duration_ms >= 0

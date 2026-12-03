@@ -1480,7 +1480,7 @@ async def test_async_cartridge_evals_cancellation_drains_tasks_and_gateway_cartr
         run_cartridge_evals_async(cart_dir, llm=slow_factory, max_concurrency=3)
     )
     await started.wait()
-    await asyncio.sleep(0.02)
+    await asyncio.sleep(0)
     eval_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await eval_task

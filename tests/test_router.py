@@ -16,6 +16,10 @@ from looplet.router import (
 )
 from looplet.types import LLMBackend
 
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:looplet\\.router\\.CostTracker is deprecated:DeprecationWarning"
+)
+
 # ── Helpers ─────────────────────────────────────────────────────
 
 
@@ -834,7 +838,8 @@ def test_fallback_router_satisfies_model_router():
 
 def test_cost_tracker_initial_state():
     llm = MockLLM()
-    tracker = CostTracker(backend=llm, cost_per_1k_input=0.01, cost_per_1k_output=0.02)
+    with pytest.warns(DeprecationWarning, match="looplet.cost.CostTracker"):
+        tracker = CostTracker(backend=llm, cost_per_1k_input=0.01, cost_per_1k_output=0.02)
     assert tracker.total_cost == 0.0
     assert tracker.total_input_tokens == 0
     assert tracker.total_output_tokens == 0

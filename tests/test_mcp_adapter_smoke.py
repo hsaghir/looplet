@@ -1045,15 +1045,8 @@ class TestMCPStartupCleanup:
         assert time.monotonic() - started < 2.0
         assert adapter._proc is None
         assert len(spawned) == 1
-        assert spawned[0].poll() is not None
+        assert spawned[0].wait(timeout=1.0) is not None
         if os.name == "posix":
             child_pid = int(pid_file.read_text())
-            deadline = time.monotonic() + 1.0
-            while time.monotonic() < deadline:
-                try:
-                    os.kill(child_pid, 0)
-                except ProcessLookupError:
-                    break
-                time.sleep(0.01)
-            else:
-                pytest.fail(f"MCP child process {child_pid} survived timeout cleanup")
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_pid, 0)

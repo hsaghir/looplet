@@ -27,9 +27,10 @@ import io
 import json
 import os
 import threading
-import time
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from looplet.cartridge.scaffold import scaffold_cartridge
 from looplet.rpc import RPCServer
@@ -121,6 +122,14 @@ def test_cancel_command_mid_run_emits_cancelled(tmp_path: Path) -> None:
 
     # Orchestrator pre-installs the cancel token; the server must reuse it.
     token = CancelToken()
+    cancelled = threading.Event()
+    orig_cancel = token.cancel
+
+    def _on_cancel(reason: str = "cancelled") -> None:
+        orig_cancel(reason)
+        cancelled.set()
+
+    token.cancel = _on_cancel  # type: ignore[method-assign]
     server.preset.config.cancel_token = token
 
     max_steps = 50
@@ -139,10 +148,9 @@ def test_cancel_command_mid_run_emits_cancelled(tmp_path: Path) -> None:
     write_stream.write(json.dumps({"cmd": "cancel"}) + "\n")
     write_stream.flush()
 
-    deadline = time.time() + 5.0
-    while not token.is_cancelled and time.time() < deadline:
-        time.sleep(0.01)
-    assert token.is_cancelled, "wire cancel did not trip the CancelToken"
+    assert cancelled.wait(timeout=5.0) and token.is_cancelled, (
+        "wire cancel did not trip the CancelToken"
+    )
 
     # Release the backend; the loop emits the in-flight step then stops at the
     # next between-turns cancel check.
@@ -174,7 +182,9 @@ def test_cancel_command_mid_run_emits_cancelled(tmp_path: Path) -> None:
     )
 
 
-def test_cancel_command_creates_token_when_none_preinstalled(tmp_path: Path) -> None:
+def test_cancel_command_creates_token_when_none_preinstalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """When the preset has no cancel token, the server installs its own and the
     wire cancel still stops the run."""
     ws = _scaffold(tmp_path)
@@ -184,6 +194,15 @@ def test_cancel_command_creates_token_when_none_preinstalled(tmp_path: Path) -> 
     server.cmd_load_workspace({"path": str(ws), "runtime": {"workspace": str(tmp_path)}})
     server.preset.config.use_native_tools = False
     assert server.preset.config.cancel_token is None  # fresh cartridge
+
+    cancelled = threading.Event()
+    orig_cancel = CancelToken.cancel
+
+    def _track_cancel(self: CancelToken, reason: str = "cancelled") -> None:
+        orig_cancel(self, reason)
+        cancelled.set()
+
+    monkeypatch.setattr(CancelToken, "cancel", _track_cancel)
 
     backend = _BlockingBackend(block_call=3)
     server.backend = backend
@@ -196,19 +215,13 @@ def test_cancel_command_creates_token_when_none_preinstalled(tmp_path: Path) -> 
     runner.start()
     assert backend.reached.wait(timeout=5.0)
 
-    # The server-created token is exposed for the duration of the run.
-    deadline = time.time() + 5.0
-    while server._active_cancel_token is None and time.time() < deadline:  # noqa: SLF001
-        time.sleep(0.01)
+    # The server-created token is already installed before the loop calls the backend.
     token = server._active_cancel_token  # noqa: SLF001
     assert token is not None, "server did not install a cancel token"
 
     write_stream.write(json.dumps({"cmd": "cancel"}) + "\n")
     write_stream.flush()
-    deadline = time.time() + 5.0
-    while not token.is_cancelled and time.time() < deadline:
-        time.sleep(0.01)
-    assert token.is_cancelled
+    assert cancelled.wait(timeout=5.0) and token.is_cancelled
 
     backend.release.set()
     runner.join(timeout=5.0)

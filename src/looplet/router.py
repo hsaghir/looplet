@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextvars
 import inspect
 import logging
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, AsyncGenerator, AsyncIterator, Iterator, Protocol, cast, runtime_checkable
 
@@ -448,6 +449,12 @@ class CostTracker:
     ) -> None:
         if backend is None:
             raise TypeError("CostTracker(backend=..., ...) - backend is required")
+        warnings.warn(
+            "looplet.router.CostTracker is deprecated; use looplet.cost.CostTracker "
+            "with looplet.cost.CostHook instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self._backend = backend
         self._cost_per_1k_input = cost_per_1k_input
         self._cost_per_1k_output = cost_per_1k_output

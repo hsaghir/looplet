@@ -1841,6 +1841,193 @@ def _try_build_forkable_eval_preset(cdir: Path, base_runtime: dict[str, Any]) ->
     return template
 
 
+def _validate_eval_run_inputs(
+    overview: CartridgeEvals,
+    llm: Any,
+    *,
+    output_dir: str | Path | None,
+    cases: list[str] | None,
+    case_marks: list[str] | None,
+    max_concurrency: int,
+) -> tuple[bool, list[EvalCase], dict[str, Path]]:
+    if type(max_concurrency) is not int or max_concurrency < 1:
+        raise ValueError("max_concurrency must be an integer >= 1")
+    is_llm_factory = isinstance(llm, type) or (
+        callable(llm) and not callable(getattr(llm, "generate", None))
+    )
+    if (
+        max_concurrency > 1
+        and not is_llm_factory
+        and (
+            getattr(llm, "conversation_mode", "text") == "stateful"
+            or getattr(llm, "_use_previous_response_id", False) is True
+        )
+    ):
+        raise ValueError(
+            "max_concurrency > 1 cannot share a stateful backend instance; "
+            "disable previous_response_id or pass a per-case backend factory callable"
+        )
+    selected = _select_eval_cases(overview.cases, cases, case_marks=case_marks)
+    if not overview.graders:
+        raise ValueError("No graders selected")
+    for case in selected:
+        if "expected" in case.task:
+            raise ValueError(
+                f"Eval case {case.id!r} puts reserved grader data in task['expected']; "
+                "use the top-level case expected field"
+            )
+    run_dirs: dict[str, Path] = {}
+    if output_dir is not None:
+        output_root = Path(output_dir)
+        for case in selected:
+            run_dir = _contained_child(
+                output_root,
+                _validate_case_id(case.id),
+                label="eval run directory",
+            )
+            if run_dir.exists() or run_dir.is_symlink():
+                raise FileExistsError(
+                    f"Eval output already exists: {run_dir}. "
+                    "Choose a new output_dir (CLI: --out) to preserve saved runs."
+                )
+            run_dirs[case.id] = run_dir
+    return is_llm_factory, selected, run_dirs
+
+
+def _prepare_eval_case_workspace(
+    case: EvalCase,
+    *,
+    output_dir: str | Path | None,
+    run_dirs: dict[str, Path],
+    base_runtime: dict[str, Any],
+    workspace_key: str,
+    load_definitions: Callable[[dict[str, Any]], CartridgeEvals],
+    build_preset: Callable[[dict[str, Any]], Any],
+) -> tuple[Path | None, Path, CartridgeEvals, Any]:
+    if output_dir is not None:
+        run_dir: Path | None = run_dirs[case.id]
+        run_dir.mkdir(parents=True, mode=0o700)
+        begin_artifact_write(run_dir)
+        sandbox = run_dir / "workspace"
+    else:
+        run_dir = None
+        sandbox = Path(tempfile.mkdtemp(prefix=f"evalcase_{case.id}_"))
+    try:
+        seed_case_workspace(case, sandbox)
+        case_runtime = dict(base_runtime)
+        case_runtime[workspace_key] = str(sandbox)
+        bundle = load_definitions(case_runtime)
+        preset = build_preset(case_runtime)
+        return run_dir, sandbox, bundle, preset
+    except BaseException:
+        if run_dir is None:
+            shutil.rmtree(sandbox, ignore_errors=True)
+        raise
+
+
+def _bind_eval_case_execution(
+    preset: Any,
+    bundle: CartridgeEvals,
+    case: EvalCase,
+    *,
+    run_dir: Path | None,
+    max_steps: int | None,
+    judge_llm: "LLMBackend | None",
+    llm: Any,
+    is_llm_factory: bool,
+    capture: bool,
+    redact: Callable[[str], str] | None,
+    redact_upstream: bool,
+) -> tuple[EvalHook, dict[str, Any], Any, Any, Any]:
+    if max_steps is not None:
+        preset.config.max_steps = max_steps
+        if hasattr(preset.state, "max_steps"):
+            preset.state.max_steps = max_steps
+    if run_dir is None and "persistence" not in preset.config.disabled_defaults:
+        preset.config.disabled_defaults = [*preset.config.disabled_defaults, "persistence"]
+
+    hook = EvalHook(
+        evaluators=bundle.graders,
+        collectors=bundle.collectors,
+        judge_llm=judge_llm,
+        expected=case.expected,
+    )
+    preset.hooks = [existing for existing in preset.hooks if not isinstance(existing, EvalHook)]
+    preset.hooks.append(hook)
+
+    task = {k: v for k, v in (case.task or {}).items() if k != "files"}
+    case_llm = llm() if is_llm_factory else llm
+    recorder = None
+    run_llm = case_llm
+    if capture and run_dir is not None:
+        from looplet.provenance import ProvenanceSink  # noqa: PLC0415
+
+        sink = ProvenanceSink(dir=run_dir, redact=redact, redact_upstream=redact_upstream)
+        run_llm = sink.wrap_llm(case_llm)
+        recorder = sink.trajectory_hook()
+    elif redact is not None:
+        from looplet.provenance import (  # noqa: PLC0415
+            AsyncRecordingLLMBackend,
+            RecordingLLMBackend,
+        )
+
+        use_async_rec = any(
+            inspect.iscoroutinefunction(getattr(case_llm, m, None))
+            for m in ("generate", "generate_with_tools")
+        )
+        rec_cls = AsyncRecordingLLMBackend if use_async_rec else RecordingLLMBackend
+        run_llm = rec_cls(case_llm, redact=redact, redact_upstream=redact_upstream)
+    return hook, task, case_llm, run_llm, recorder
+
+
+def _finalize_eval_context_metadata(
+    final_context: EvalContext | None,
+    preset: Any,
+    *,
+    failed: bool,
+) -> None:
+    if final_context is None:
+        return
+    state_metadata = getattr(preset.state, "metadata", {})
+    if isinstance(state_metadata, dict):
+        for key in (
+            "run_status",
+            "run_phase",
+            "termination_reason",
+            "llm_calls",
+            "usage_total",
+            "replay",
+            "looplet_run_stats",
+        ):
+            if key in state_metadata:
+                final_context.metadata[key] = state_metadata[key]
+    envelope = getattr(preset.state, "run_envelope", None)
+    if envelope is not None:
+        final_context.metadata["run_envelope"] = envelope.to_dict()
+    stats = getattr(preset.state, "_looplet_run_stats", None)
+    if isinstance(stats, dict):
+        final_context.metadata["looplet_run_stats"] = dict(stats)
+    if failed:
+        final_context.metadata.update(run_status="failed", run_phase="terminal")
+
+
+def _make_eval_run_record(
+    case: EvalCase,
+    hook: EvalHook,
+    run_dir: Path | None,
+    sandbox: Path,
+) -> EvalRunRecord:
+    directory = run_dir if run_dir is not None else sandbox
+    ctx = hook.context if hook.context is not None else EvalContext(steps=[])
+    return EvalRunRecord(
+        case=case,
+        context=ctx,
+        results=list(hook.results),
+        directory=directory,
+        cleanup_directory=None if run_dir is not None else sandbox,
+    )
+
+
 async def run_cartridge_evals_async(
     cartridge_dir: str | Path,
     *,
@@ -1868,133 +2055,65 @@ async def run_cartridge_evals_async(
     from looplet.cartridge import cartridge_to_preset  # noqa: PLC0415
     from looplet.checkpoint import _run_persistence  # noqa: PLC0415
 
-    if type(max_concurrency) is not int or max_concurrency < 1:
-        raise ValueError("max_concurrency must be an integer >= 1")
-    is_llm_factory = isinstance(llm, type) or (
-        callable(llm) and not callable(getattr(llm, "generate", None))
-    )
-    if (
-        max_concurrency > 1
-        and not is_llm_factory
-        and (
-            getattr(llm, "conversation_mode", "text") == "stateful"
-            or getattr(llm, "_use_previous_response_id", False) is True
-        )
-    ):
-        raise ValueError(
-            "max_concurrency > 1 cannot share a stateful backend instance; "
-            "disable previous_response_id or pass a per-case backend factory callable"
-        )
-
     cdir = Path(cartridge_dir)
     base_runtime = dict(runtime or {})
     overview = await _run_persistence(
         lambda: load_cartridge_evals(cdir, runtime=base_runtime, strict=True)
     )
-    selected = _select_eval_cases(overview.cases, cases, case_marks=case_marks)
-    if not overview.graders:
-        raise ValueError("No graders selected")
-    for case in selected:
-        if "expected" in case.task:
-            raise ValueError(
-                f"Eval case {case.id!r} puts reserved grader data in task['expected']; "
-                "use the top-level case expected field"
-            )
-
-    run_dirs: dict[str, Path] = {}
-    if output_dir is not None:
-        output_root = Path(output_dir)
-        for case in selected:
-            run_dir = _contained_child(
-                output_root,
-                _validate_case_id(case.id),
-                label="eval run directory",
-            )
-            if run_dir.exists() or run_dir.is_symlink():
-                raise FileExistsError(
-                    f"Eval output already exists: {run_dir}. "
-                    "Choose a new output_dir (CLI: --out) to preserve saved runs."
-                )
-            run_dirs[case.id] = run_dir
+    is_llm_factory, selected, run_dirs = _validate_eval_run_inputs(
+        overview,
+        llm,
+        output_dir=output_dir,
+        cases=cases,
+        case_marks=case_marks,
+        max_concurrency=max_concurrency,
+    )
 
     template_preset = await _run_persistence(_try_build_forkable_eval_preset, cdir, base_runtime)
 
     async def _execute_one_case_async(case: EvalCase) -> EvalRunRecord:
-        def _prep_case() -> tuple[Path | None, Path, CartridgeEvals, Any]:
-            if output_dir is not None:
-                rdir: Path | None = run_dirs[case.id]
-                rdir.mkdir(parents=True, mode=0o700)
-                begin_artifact_write(rdir)
-                sb = rdir / "workspace"
-            else:
-                rdir = None
-                sb = Path(tempfile.mkdtemp(prefix=f"evalcase_{case.id}_"))
-            try:
-                seed_case_workspace(case, sb)
-                case_rt = dict(base_runtime)
-                case_rt[workspace_key] = str(sb)
-                bnd = _rebind_eval_bundle(overview, case_rt)
-                pst = (
-                    template_preset.fork()
+        run_dir, sandbox, bundle, preset = await _run_persistence(
+            lambda: _prepare_eval_case_workspace(
+                case,
+                output_dir=output_dir,
+                run_dirs=run_dirs,
+                base_runtime=base_runtime,
+                workspace_key=workspace_key,
+                load_definitions=lambda case_rt: _rebind_eval_bundle(overview, case_rt),
+                build_preset=(
+                    (lambda _case_rt: template_preset.fork())
                     if template_preset is not None
-                    else cartridge_to_preset(cdir, runtime=case_rt)
-                )
-                return rdir, sb, bnd, pst
-            except BaseException:
-                if rdir is None:
-                    shutil.rmtree(sb, ignore_errors=True)
-                raise
-
-        run_dir, sandbox, bundle, preset = await _run_persistence(_prep_case)
-        if max_steps is not None:
-            preset.config.max_steps = max_steps
-            if hasattr(preset.state, "max_steps"):
-                preset.state.max_steps = max_steps
-        if run_dir is None and "persistence" not in preset.config.disabled_defaults:
-            preset.config.disabled_defaults = [*preset.config.disabled_defaults, "persistence"]
-
-        hook = EvalHook(
-            evaluators=bundle.graders,
-            collectors=bundle.collectors,
-            judge_llm=judge_llm,
-            expected=case.expected,
+                    else (lambda case_rt: cartridge_to_preset(cdir, runtime=case_rt))
+                ),
+            )
         )
-        preset.hooks = [existing for existing in preset.hooks if not isinstance(existing, EvalHook)]
-        preset.hooks.append(hook)
-
+        hook: EvalHook | None = None
         task = {k: v for k, v in (case.task or {}).items() if k != "files"}
-        case_llm = llm() if is_llm_factory else llm
-        recorder = None
-        run_llm = case_llm
-        if capture and run_dir is not None:
-            from looplet.provenance import ProvenanceSink  # noqa: PLC0415
-
-            sink = ProvenanceSink(dir=run_dir, redact=redact, redact_upstream=redact_upstream)
-            run_llm = sink.wrap_llm(case_llm)
-            recorder = sink.trajectory_hook()
-        elif redact is not None:
-            from looplet.provenance import (  # noqa: PLC0415
-                AsyncRecordingLLMBackend,
-                RecordingLLMBackend,
-            )
-
-            use_async_rec = any(
-                inspect.iscoroutinefunction(getattr(case_llm, m, None))
-                for m in ("generate", "generate_with_tools")
-            )
-            rec_cls = AsyncRecordingLLMBackend if use_async_rec else RecordingLLMBackend
-            run_llm = rec_cls(case_llm, redact=redact, redact_upstream=redact_upstream)
-
+        case_llm: Any = None
+        recorder: Any = None
         failed = False
         interrupted_context = None
         try:
+            hook, task, case_llm, run_llm, recorder = _bind_eval_case_execution(
+                preset,
+                bundle,
+                case,
+                run_dir=run_dir,
+                max_steps=max_steps,
+                judge_llm=judge_llm,
+                llm=llm,
+                is_llm_factory=is_llm_factory,
+                capture=capture,
+                redact=redact,
+                redact_upstream=redact_upstream,
+            )
             async for _ in preset.run_async(
                 run_llm, task=task, extra_hooks=[recorder] if recorder is not None else []
             ):
                 pass
         except BaseException as exc:
             failed = True
-            interrupted_context = hook.context or EvalContext(
+            interrupted_context = (hook.context if hook is not None else None) or EvalContext(
                 steps=list(preset.state.steps), task=task, stop_reason="error"
             )
             interrupted_context.metadata["eval_run_error"] = {
@@ -2004,30 +2123,16 @@ async def run_cartridge_evals_async(
             raise
         finally:
             try:
-                final_context = interrupted_context or hook.context
-                if final_context is not None:
-                    state_metadata = getattr(preset.state, "metadata", {})
-                    if isinstance(state_metadata, dict):
-                        for key in (
-                            "run_status",
-                            "run_phase",
-                            "termination_reason",
-                            "llm_calls",
-                            "usage_total",
-                            "replay",
-                            "looplet_run_stats",
-                        ):
-                            if key in state_metadata:
-                                final_context.metadata[key] = state_metadata[key]
-                    envelope = getattr(preset.state, "run_envelope", None)
-                    if envelope is not None:
-                        final_context.metadata["run_envelope"] = envelope.to_dict()
-                    stats = getattr(preset.state, "_looplet_run_stats", None)
-                    if isinstance(stats, dict):
-                        final_context.metadata["looplet_run_stats"] = dict(stats)
-                    if failed:
-                        final_context.metadata.update(run_status="failed", run_phase="terminal")
-                if run_dir is not None:
+                _finalize_eval_context_metadata(
+                    interrupted_context or (hook.context if hook is not None else None),
+                    preset,
+                    failed=failed,
+                )
+                if run_dir is not None and (
+                    recorder is not None
+                    or interrupted_context is not None
+                    or (hook is not None and hook.context is not None)
+                ):
                     await _run_persistence(
                         lambda: save_eval_run(
                             run_dir,
@@ -2040,7 +2145,7 @@ async def run_cartridge_evals_async(
                     )
             finally:
                 preset.close()
-                if is_llm_factory:
+                if is_llm_factory and case_llm is not None:
                     aclose = getattr(case_llm, "aclose", None)
                     close_llm = getattr(case_llm, "close", None)
                     if callable(aclose):
@@ -2054,15 +2159,8 @@ async def run_cartridge_evals_async(
                 if failed and run_dir is None:
                     shutil.rmtree(sandbox, ignore_errors=True)
 
-        directory = run_dir if run_dir is not None else sandbox
-        ctx = hook.context if hook.context is not None else EvalContext(steps=[])
-        return EvalRunRecord(
-            case=case,
-            context=ctx,
-            results=list(hook.results),
-            directory=directory,
-            cleanup_directory=None if run_dir is not None else sandbox,
-        )
+        assert hook is not None
+        return _make_eval_run_record(case, hook, run_dir, sandbox)
 
     try:
         if max_concurrency == 1 or len(selected) <= 1:
@@ -2150,109 +2248,53 @@ def _run_case_evals(
     redact_upstream: bool = True,
     max_concurrency: int = 1,
 ) -> list["EvalRunRecord"]:
-    if type(max_concurrency) is not int or max_concurrency < 1:
-        raise ValueError("max_concurrency must be an integer >= 1")
-    is_llm_factory = isinstance(llm, type) or (
-        callable(llm) and not callable(getattr(llm, "generate", None))
-    )
-    if (
-        max_concurrency > 1
-        and not is_llm_factory
-        and (
-            getattr(llm, "conversation_mode", "text") == "stateful"
-            or getattr(llm, "_use_previous_response_id", False) is True
-        )
-    ):
-        raise ValueError(
-            "max_concurrency > 1 cannot share a stateful backend instance; "
-            "disable previous_response_id or pass a per-case backend factory callable"
-        )
     base_runtime = dict(runtime or {})
-    selected = _select_eval_cases(overview.cases, cases, case_marks=case_marks)
-    if not overview.graders:
-        raise ValueError("No graders selected")
-    for case in selected:
-        if "expected" in case.task:
-            raise ValueError(
-                f"Eval case {case.id!r} puts reserved grader data in task['expected']; "
-                "use the top-level case expected field"
-            )
-
-    run_dirs: dict[str, Path] = {}
-    if output_dir is not None:
-        output_root = Path(output_dir)
-        for case in selected:
-            run_dir = _contained_child(
-                output_root,
-                _validate_case_id(case.id),
-                label="eval run directory",
-            )
-            if run_dir.exists() or run_dir.is_symlink():
-                raise FileExistsError(
-                    f"Eval output already exists: {run_dir}. "
-                    "Choose a new output_dir (CLI: --out) to preserve saved runs."
-                )
-            run_dirs[case.id] = run_dir
+    is_llm_factory, selected, run_dirs = _validate_eval_run_inputs(
+        overview,
+        llm,
+        output_dir=output_dir,
+        cases=cases,
+        case_marks=case_marks,
+        max_concurrency=max_concurrency,
+    )
 
     def _execute_one_case(case: EvalCase) -> EvalRunRecord:
-        if output_dir is not None:
-            run_dir: Path | None = run_dirs[case.id]
-            run_dir.mkdir(parents=True, mode=0o700)
-            begin_artifact_write(run_dir)
-            sandbox = run_dir / "workspace"
-        else:
-            run_dir = None
-            sandbox = Path(tempfile.mkdtemp(prefix=f"evalcase_{case.id}_"))
-        try:
-            seed_case_workspace(case, sandbox)
-            case_runtime = dict(base_runtime)
-            case_runtime[workspace_key] = str(sandbox)
-            bundle = load_definitions(case_runtime)
-            preset = build_preset(case_runtime)
-        except BaseException:
-            if run_dir is None:
-                shutil.rmtree(sandbox, ignore_errors=True)
-            raise
-        if max_steps is not None:
-            preset.config.max_steps = max_steps
-            if hasattr(preset.state, "max_steps"):
-                preset.state.max_steps = max_steps
-        if run_dir is None and "persistence" not in preset.config.disabled_defaults:
-            preset.config.disabled_defaults = [*preset.config.disabled_defaults, "persistence"]
-
-        hook = EvalHook(
-            evaluators=bundle.graders,
-            collectors=bundle.collectors,
-            judge_llm=judge_llm,
-            expected=case.expected,
+        run_dir, sandbox, bundle, preset = _prepare_eval_case_workspace(
+            case,
+            output_dir=output_dir,
+            run_dirs=run_dirs,
+            base_runtime=base_runtime,
+            workspace_key=workspace_key,
+            load_definitions=load_definitions,
+            build_preset=build_preset,
         )
-        preset.hooks = [existing for existing in preset.hooks if not isinstance(existing, EvalHook)]
-        preset.hooks.append(hook)
-
+        hook: EvalHook | None = None
         task = {k: v for k, v in (case.task or {}).items() if k != "files"}
-        case_llm = llm() if is_llm_factory else llm
-        recorder = None
-        run_llm = case_llm
-        if capture and run_dir is not None:
-            from looplet.provenance import ProvenanceSink  # noqa: PLC0415
-
-            sink = ProvenanceSink(dir=run_dir, redact=redact, redact_upstream=redact_upstream)
-            run_llm = sink.wrap_llm(case_llm)
-            recorder = sink.trajectory_hook()
-        elif redact is not None:
-            from looplet.provenance import RecordingLLMBackend  # noqa: PLC0415
-
-            run_llm = RecordingLLMBackend(case_llm, redact=redact, redact_upstream=redact_upstream)
+        case_llm: Any = None
+        recorder: Any = None
         failed = False
         interrupted_context = None
         try:
+            hook, task, case_llm, run_llm, recorder = _bind_eval_case_execution(
+                preset,
+                bundle,
+                case,
+                run_dir=run_dir,
+                max_steps=max_steps,
+                judge_llm=judge_llm,
+                llm=llm,
+                is_llm_factory=is_llm_factory,
+                capture=capture,
+                redact=redact,
+                redact_upstream=redact_upstream,
+            )
             for _ in preset.run(
                 run_llm, task=task, extra_hooks=[recorder] if recorder is not None else []
             ):
                 pass
         except BaseException as exc:
             failed = True
-            interrupted_context = hook.context or EvalContext(
+            interrupted_context = (hook.context if hook is not None else None) or EvalContext(
                 steps=list(preset.state.steps), task=task, stop_reason="error"
             )
             interrupted_context.metadata["eval_run_error"] = {
@@ -2262,30 +2304,16 @@ def _run_case_evals(
             raise
         finally:
             try:
-                final_context = interrupted_context or hook.context
-                if final_context is not None:
-                    state_metadata = getattr(preset.state, "metadata", {})
-                    if isinstance(state_metadata, dict):
-                        for key in (
-                            "run_status",
-                            "run_phase",
-                            "termination_reason",
-                            "llm_calls",
-                            "usage_total",
-                            "replay",
-                            "looplet_run_stats",
-                        ):
-                            if key in state_metadata:
-                                final_context.metadata[key] = state_metadata[key]
-                    envelope = getattr(preset.state, "run_envelope", None)
-                    if envelope is not None:
-                        final_context.metadata["run_envelope"] = envelope.to_dict()
-                    stats = getattr(preset.state, "_looplet_run_stats", None)
-                    if isinstance(stats, dict):
-                        final_context.metadata["looplet_run_stats"] = dict(stats)
-                    if failed:
-                        final_context.metadata.update(run_status="failed", run_phase="terminal")
-                if run_dir is not None:
+                _finalize_eval_context_metadata(
+                    interrupted_context or (hook.context if hook is not None else None),
+                    preset,
+                    failed=failed,
+                )
+                if run_dir is not None and (
+                    recorder is not None
+                    or interrupted_context is not None
+                    or (hook is not None and hook.context is not None)
+                ):
                     save_eval_run(
                         run_dir,
                         recorder=recorder,
@@ -2297,20 +2325,13 @@ def _run_case_evals(
             finally:
                 preset.close()
                 close_llm = getattr(case_llm, "close", None)
-                if is_llm_factory and callable(close_llm):
+                if is_llm_factory and case_llm is not None and callable(close_llm):
                     close_llm()
                 if failed and run_dir is None:
                     shutil.rmtree(sandbox, ignore_errors=True)
 
-        directory = run_dir if run_dir is not None else sandbox
-        ctx = hook.context if hook.context is not None else EvalContext(steps=[])
-        return EvalRunRecord(
-            case=case,
-            context=ctx,
-            results=list(hook.results),
-            directory=directory,
-            cleanup_directory=None if run_dir is not None else sandbox,
-        )
+        assert hook is not None
+        return _make_eval_run_record(case, hook, run_dir, sandbox)
 
     if max_concurrency == 1 or len(selected) <= 1:
         records: list[EvalRunRecord] = []

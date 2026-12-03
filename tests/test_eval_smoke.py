@@ -1319,3 +1319,40 @@ class TestEvalHookCollectors:
         assert hook.results[0].score == 1.0
         assert hook.results[1].name == "collector:collect_bad"
         assert hook.results[1].label == "error"
+
+
+def test_run_cartridge_evals_cleans_up_sandbox_when_llm_factory_fails(tmp_path) -> None:
+    import shutil
+
+    from looplet import run_cartridge_evals, scaffold_cartridge
+
+    cdir = scaffold_cartridge(tmp_path / "agent.cartridge", name="eval-cleanup", tools=[])
+    evals_dir = cdir / "evals"
+    (evals_dir / "cases").mkdir(parents=True)
+    (evals_dir / "cases" / "c1.json").write_text('{"id": "c1", "task": {"goal": "x"}}\n')
+    (evals_dir / "eval_ok.py").write_text("def eval_ok(ctx):\n    return 1.0\n")
+
+    created_sandboxes: list[str] = []
+    real_mkdtemp = __import__("tempfile").mkdtemp
+
+    def track_mkdtemp(*args, **kwargs):
+        path = real_mkdtemp(*args, **kwargs)
+        created_sandboxes.append(path)
+        return path
+
+    def broken_factory():
+        raise RuntimeError("factory boom")
+
+    import looplet.evals as evals_mod
+
+    orig_mkdtemp = evals_mod.tempfile.mkdtemp
+    evals_mod.tempfile.mkdtemp = track_mkdtemp
+    try:
+        with pytest.raises(RuntimeError, match="factory boom"):
+            run_cartridge_evals(cdir, llm=broken_factory)
+        assert len(created_sandboxes) == 1
+        assert not __import__("pathlib").Path(created_sandboxes[0]).exists()
+    finally:
+        evals_mod.tempfile.mkdtemp = orig_mkdtemp
+        for path in created_sandboxes:
+            shutil.rmtree(path, ignore_errors=True)

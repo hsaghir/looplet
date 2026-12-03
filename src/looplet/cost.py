@@ -28,6 +28,7 @@ Usage::
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -111,14 +112,14 @@ def extract_usage(raw_response: Any) -> dict[str, int]:
     usage = getattr(raw_response, "usage", None)
     if usage is None:
         usage = getattr(raw_response, "usage_metadata", None)
-    if usage is None and isinstance(raw_response, dict):
+    if usage is None and isinstance(raw_response, Mapping):
         usage = raw_response.get("usage", raw_response.get("usage_metadata", raw_response))
 
     if usage is None:
         return out
 
     def _g(obj: Any, key: str) -> int:
-        if isinstance(obj, dict):
+        if isinstance(obj, Mapping):
             v = obj.get(key, 0)
         else:
             v = getattr(obj, key, 0)
@@ -127,12 +128,12 @@ def extract_usage(raw_response: Any) -> dict[str, int]:
         except (TypeError, ValueError):
             return 0
 
-    if isinstance(usage, dict) and ("input" in usage or "output" in usage):
+    if isinstance(usage, Mapping) and ("input" in usage or "output" in usage):
         return {key: _g(usage, key) for key in out}
 
     if (
         (
-            isinstance(usage, dict)
+            isinstance(usage, Mapping)
             and (
                 "prompt_token_count" in usage
                 or "response_token_count" in usage
@@ -159,7 +160,7 @@ def extract_usage(raw_response: Any) -> dict[str, int]:
         for details_key in ("prompt_tokens_details", "input_tokens_details"):
             details = (
                 usage.get(details_key)
-                if isinstance(usage, dict)
+                if isinstance(usage, Mapping)
                 else getattr(usage, details_key, None)
             )
             if details is not None:

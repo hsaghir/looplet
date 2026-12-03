@@ -253,7 +253,7 @@ def cmd_new(args: argparse.Namespace) -> int:
     try:
         sub_preset = cartridge_to_preset(str(target_dir))
         try:
-            produced_tools = sorted(sub_preset.tools._tools.keys())
+            produced_tools = sorted(sub_preset.tools.tool_names)
             n_tools = len(produced_tools)
             sys_prompt_chars = len(sub_preset.config.system_prompt or "")
         finally:

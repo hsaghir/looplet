@@ -21,7 +21,8 @@ from typing import Any
 import pytest
 
 from looplet.cartridge import CartridgeSerializationError, cartridge_to_preset
-from looplet.permissions import PermissionDecision, PermissionHook
+from looplet.cli.spec_commands import _summarise_preset
+from looplet.permissions import PermissionDecision
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 
@@ -30,59 +31,6 @@ def _list_fixtures() -> list[Path]:
     if not FIXTURES_DIR.is_dir():
         return []
     return sorted(p for p in FIXTURES_DIR.iterdir() if p.is_dir())
-
-
-def _summarise_preset(preset: Any) -> dict[str, Any]:
-    """Reduce a loaded preset to the spec-pinned subset.
-
-    Adding a field to this summary widens the conformance contract.
-    Don't do it without updating SPEC.md.
-    """
-    cfg = preset.config
-    tools_summary = sorted(
-        (
-            {
-                "name": name,
-                "requires": list(getattr(preset.tools.tool_specs[name], "requires", []) or []),
-            }
-            for name in preset.tools.tool_names
-        ),
-        key=lambda d: d["name"],
-    )
-
-    perm_hooks = [h for h in preset.hooks if isinstance(h, PermissionHook)]
-    permissions: dict[str, Any] | None = None
-    if perm_hooks:
-        engine = perm_hooks[0].engine
-        permissions = {
-            "default": engine.default.value,
-            "rules": [
-                {
-                    "tool": rule.tool,
-                    "decision": rule.decision.value,
-                    "reason": rule.reason,
-                }
-                for rule in engine.rules
-            ],
-        }
-
-    output_schema_fields: list[str] | None = None
-    if cfg.output_schema is not None:
-        output_schema_fields = sorted(cfg.output_schema.fields)
-
-    model_meta = (cfg.tool_metadata or {}).get("model")
-
-    return {
-        "max_steps": cfg.max_steps,
-        "max_tokens": cfg.max_tokens,
-        "temperature": cfg.temperature,
-        "done_tool": cfg.done_tool,
-        "tools": tools_summary,
-        "permissions": permissions,
-        "output_schema_fields": output_schema_fields,
-        "model": model_meta,
-        "memory_source_count": len(cfg.memory_sources or []),
-    }
 
 
 @pytest.mark.parametrize("fixture_dir", _list_fixtures(), ids=lambda p: p.name)

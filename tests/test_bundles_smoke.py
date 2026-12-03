@@ -936,6 +936,29 @@ class TestSkillBundles:
         assert result.ok, result.errors
         assert sys.modules["pytest"] is loaded_pytest
 
+    def test_bundle_import_context_preserves_lazily_imported_looplet_modules(self):
+        import looplet
+        from looplet.bundles import _bundle_import_context
+
+        repo_root = Path(__file__).resolve().parents[1]
+        saved_mod = sys.modules.pop("looplet.eval_diff", None)
+        has_attr = "eval_diff" in looplet.__dict__
+        saved_attr = looplet.__dict__.pop("eval_diff", None)
+        try:
+            with _bundle_import_context((repo_root,)):
+                import looplet.eval_diff as eval_diff
+
+                loaded = sys.modules["looplet.eval_diff"]
+                assert loaded is eval_diff
+            assert sys.modules.get("looplet.eval_diff") is loaded
+        finally:
+            sys.modules.pop("looplet.eval_diff", None)
+            looplet.__dict__.pop("eval_diff", None)
+            if saved_mod is not None:
+                sys.modules["looplet.eval_diff"] = saved_mod
+            if has_attr:
+                looplet.__dict__["eval_diff"] = saved_attr
+
     def test_bundle_local_examples_package_can_shadow_loaded_examples(self, tmp_path):
         # Force the coder bundle to register its sibling modules under
         # ``examples.coder.*`` so we can verify the new bundle's load

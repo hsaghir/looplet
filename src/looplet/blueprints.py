@@ -23,7 +23,7 @@ from typing import Any, cast
 
 from looplet.bundles import SkillBundle, SkillRuntime, load_skill_bundle
 from looplet.presets import AgentPreset
-from looplet.skills import Skill
+from looplet.skills import Skill, _resolve_inside_root, _resolve_skill_file
 from looplet.tools import ToolSpec
 
 __all__ = [
@@ -171,9 +171,11 @@ def blueprint_from_bundle(
                 source_path=skill_file,
                 default_name=root.name,
             )
-        entrypoint = (root / str(skill.metadata.get("entrypoint") or "looplet.py")).resolve()
-        if not entrypoint.is_relative_to(root.resolve()):
-            raise ValueError("bundle entrypoint must remain inside its root")
+        entrypoint = _resolve_inside_root(
+            root,
+            str(skill.metadata.get("entrypoint") or "looplet.py"),
+            message="bundle entrypoint must remain inside its root",
+        )
         return AgentBlueprint(
             name=skill.name,
             description=skill.description,
@@ -375,7 +377,11 @@ def package_agent_factory_as_bundle(
         raise ValueError("out_dir already exists; choose a new directory or pass overwrite=True")
     if resolved_root.parent == resolved_root:
         raise ValueError("out_dir cannot be the filesystem root")
-    target_entrypoint = _entrypoint_path(resolved_root, entrypoint)
+    target_entrypoint = _resolve_inside_root(
+        resolved_root,
+        entrypoint,
+        message="entrypoint must stay inside bundle directory",
+    )
     if target_entrypoint == (resolved_root / "SKILL.md"):
         raise ValueError("entrypoint must not overwrite SKILL.md")
     skill_text = _render_skill_markdown(
@@ -392,7 +398,11 @@ def package_agent_factory_as_bundle(
     try:
         temp_target.mkdir(parents=True, exist_ok=False)
         (temp_target / "SKILL.md").write_text(skill_text, encoding="utf-8")
-        staged_entrypoint = _entrypoint_path(temp_target, entrypoint)
+        staged_entrypoint = _resolve_inside_root(
+            temp_target,
+            entrypoint,
+            message="entrypoint must stay inside bundle directory",
+        )
         staged_entrypoint.parent.mkdir(parents=True, exist_ok=True)
         staged_entrypoint.write_text(
             f'''"""Generated looplet bundle wrapper for {factory_ref}."""
@@ -451,7 +461,9 @@ def build(runtime: Any):
 
 def claude_skill_compatibility(skill_root: str | Path) -> ClaudeSkillCompatibility:
     """Report how a Claude/Agent Skills-style folder can run in looplet."""
-    skill_file = _skill_file_for(skill_root)
+    skill_file = _resolve_skill_file(
+        skill_root, missing_message="Claude Skill folder has no SKILL.md", resolve=False
+    )
     skill = Skill.from_markdown(
         skill_file.read_text(encoding="utf-8"),
         source_path=skill_file,
@@ -494,7 +506,9 @@ def claude_skill_compatibility(skill_root: str | Path) -> ClaudeSkillCompatibili
 
 def wrap_claude_skill_as_bundle(skill_root: str | Path, out_dir: str | Path) -> Path:
     """Wrap a Claude Skill folder as an instruction-only looplet bundle."""
-    skill_file = _skill_file_for(skill_root)
+    skill_file = _resolve_skill_file(
+        skill_root, missing_message="Claude Skill folder has no SKILL.md", resolve=False
+    )
     source_root = skill_file.parent
     target = Path(out_dir)
     source_resolved = source_root.resolve()
@@ -581,7 +595,8 @@ def build(runtime: Any):
 
 
 def _iter_tool_specs(preset: AgentPreset) -> list[ToolSpec]:
-    return [preset.tools._tools[name] for name in preset.tools.tool_names]
+    specs = preset.tools.tool_specs
+    return [specs[name] for name in preset.tools.tool_names]
 
 
 def _tool_blueprint(spec: ToolSpec) -> ToolBlueprint:
@@ -730,21 +745,6 @@ def _resolve_factory(factory_ref: str) -> Any:
 def _type_ref(value: Any) -> str:
     cls = type(value)
     return f"{cls.__module__}:{cls.__qualname__}"
-
-
-def _skill_file_for(root: str | Path) -> Path:
-    path = Path(root)
-    skill_file = path if path.is_file() and path.name == "SKILL.md" else path / "SKILL.md"
-    if not skill_file.is_file():
-        raise FileNotFoundError(f"Claude Skill folder has no SKILL.md: {path}")
-    return skill_file
-
-
-def _entrypoint_path(root: Path, entrypoint: str) -> Path:
-    target = (root / entrypoint).resolve()
-    if not target.is_relative_to(root.resolve()):
-        raise ValueError("entrypoint must stay inside bundle directory")
-    return target
 
 
 def _copytree_temp_directory(source: Path, target: Path) -> Path:

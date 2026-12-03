@@ -64,11 +64,12 @@ def _summarise_preset(preset: Any) -> dict[str, Any]:
     from looplet.permissions import PermissionHook  # noqa: PLC0415
 
     cfg = preset.config
+    tool_specs = preset.tools.tool_specs
     tools_summary = sorted(
         (
             {
                 "name": name,
-                "requires": list(getattr(preset.tools._tools[name], "requires", []) or []),
+                "requires": list(getattr(tool_specs[name], "requires", []) or []),
             }
             for name in preset.tools.tool_names
         ),
@@ -333,9 +334,10 @@ def _render_description(preset: Any, cartridge_path: Path) -> int:
 
     # Tools
     tool_names = sorted(preset.tools.tool_names)
+    tool_specs = preset.tools.tool_specs
     print(_bold(f"tools ({len(tool_names)})"))
     for name in tool_names:
-        spec = preset.tools._tools[name]  # type: ignore[attr-defined]
+        spec = tool_specs[name]
         desc = (getattr(spec, "description", "") or "").strip().splitlines()
         first = desc[0][:60] if desc else ""
         print(f"  {name:20s} {_dim(first)}")

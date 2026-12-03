@@ -1480,7 +1480,7 @@ class _ScopedLLMProxy:
             )
 
     def __getattr__(self, name: str) -> Any:
-        from looplet._backend_contract import backend_attribute
+        from looplet.backend_contract import backend_attribute
 
         return backend_attribute(self._backend, name)
 

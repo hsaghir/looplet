@@ -13,6 +13,11 @@ import json
 import os
 from typing import Any, AsyncGenerator, Callable, Generator, Sequence
 
+from looplet._backend_common import (
+    _close_async_stream,
+    _iter_history_entries,
+    _register_pending_tool_call,
+)
 from looplet.backend_contract import (
     TerminalLLMError,
     _record_response_capture,
@@ -27,17 +32,6 @@ from looplet.backends import (
     _resolve_max_tokens,
 )
 from looplet.cost import extract_usage
-
-
-async def _close_async_stream(stream_resp: Any) -> None:
-    if stream_resp is None:
-        return
-    close_fn: Any = getattr(stream_resp, "aclose", None) or getattr(stream_resp, "close", None)
-    if callable(close_fn):
-        res = close_fn()
-        if inspect.isawaitable(res):
-            await res
-
 
 __all__ = [
     "AsyncGeminiBackend",
@@ -137,8 +131,6 @@ def _gemini_conversation_contents(
     prompt: str,
 ) -> list[dict[str, Any]]:
     """Translate a detached Looplet conversation snapshot into Gemini ``contents``."""
-    from looplet.result_projection import model_result_payload
-
     if snapshot is None:
         return [{"role": "user", "parts": [{"text": prompt}]}]
 
@@ -146,66 +138,30 @@ def _gemini_conversation_contents(
     pending: dict[str, str] = {}
     raw_msgs = (snapshot.get("conversation") or {}).get("messages", [])
 
-    for message in raw_msgs:
-        role = message.get("role", "user")
-        content = message.get("content", "")
-        metadata = message.get("metadata", {}) or {}
-        result = message.get("tool_result")
-        if result is not None:
-            call_id = result.get("call_id") or metadata.get("tool_call_id")
-            tool_name = str(result.get("tool") or "")
-            res_meta = result.get("metadata", {}) or {}
-            exec_status = res_meta.get("execution_status")
-            payload = model_result_payload(
-                result.get("data"),
-                error=result.get("error"),
-                error_kind=result.get("error_kind"),
-                error_retriable=result.get("error_retriable"),
-                execution_status=(
-                    exec_status if isinstance(exec_status, str) and exec_status else None
-                ),
-                result_key=result.get("result_key"),
-                warnings=result.get("warnings"),
-                delivery=res_meta.get("model_projection", {}).get("delivery"),
-            )
-            if isinstance(call_id, str) and call_id in pending:
-                resolved_name = pending.pop(call_id) or tool_name
-                _append_gemini_turn(
-                    contents,
-                    "user",
-                    [{"function_response": {"name": resolved_name, "response": payload}}],
-                )
-            else:
-                if pending:
-                    raise TerminalLLMError(
-                        "Unpaired provider tool result", termination_reason="unsupported_context"
-                    )
-                _append_gemini_turn(
-                    contents,
-                    "user",
-                    [
-                        {
-                            "text": f"[TOOL RESULT {tool_name}] {json.dumps(payload, ensure_ascii=False)}"
-                        }
-                    ],
-                )
-            continue
-
-        if metadata.get("kind") == "compaction_boundary" or role == "system":
+    for kind, value in _iter_history_entries(raw_msgs, pending):
+        if kind == "tool_result":
+            _call_id, resolved_name, payload = value
             _append_gemini_turn(
                 contents,
                 "user",
-                [{"text": f"[PRIOR CONTEXT, NOT VERIFIED FACTS] {content}"}],
+                [{"function_response": {"name": resolved_name, "response": payload}}],
             )
             continue
-
-        if role != "user" and metadata.get("origin") not in {"model", "host"}:
+        if kind == "unpaired_tool_result":
+            tool_name, payload = value
+            _append_gemini_turn(
+                contents,
+                "user",
+                [{"text": f"[TOOL RESULT {tool_name}] {json.dumps(payload, ensure_ascii=False)}"}],
+            )
             continue
-
+        if kind == "prior_context":
+            _append_gemini_turn(contents, "user", [{"text": value}])
+            continue
+        role, content = value
         if role == "user":
             _append_gemini_turn(contents, "user", _gemini_user_parts(content))
             continue
-
         if isinstance(content, str):
             if content:
                 _append_gemini_turn(contents, "model", [{"text": content}])
@@ -218,13 +174,8 @@ def _gemini_conversation_contents(
             if btype == "text" and data.get("text"):
                 model_parts.append({"text": str(data["text"])})
             elif btype == "tool_use":
-                identifier = data.get("id")
                 name = str(data.get("name", ""))
-                if not isinstance(identifier, str) or not identifier or identifier in pending:
-                    raise TerminalLLMError(
-                        "Invalid provider tool identifier", termination_reason="unsupported_context"
-                    )
-                pending[identifier] = name
+                _register_pending_tool_call(pending, data.get("id"), name)
                 raw_input = data.get("input", {})
                 args = dict(raw_input) if isinstance(raw_input, dict) else {"value": raw_input}
                 model_parts.append({"function_call": {"name": name, "args": args}})

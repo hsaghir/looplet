@@ -14,8 +14,8 @@ from threading import RLock
 from typing import Any
 from uuid import uuid4
 
-from looplet._backend_contract import json_snapshot
 from looplet._storage import DiskBackedDict
+from looplet.backend_contract import json_snapshot
 
 _CHECKPOINT_REFERENCE = "__looplet_file_result_store_v1__"
 

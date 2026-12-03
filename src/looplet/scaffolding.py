@@ -21,7 +21,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
-from looplet._backend_contract import TerminalLLMError
+from looplet.backend_contract import TerminalLLMError
 from looplet.native_tools import NativeToolPolicy, NativeToolUnsupportedError
 
 logger = logging.getLogger(__name__)

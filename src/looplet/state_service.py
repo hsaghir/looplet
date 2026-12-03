@@ -59,6 +59,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from looplet._jsonl_ipc import JsonlLineReader
+from looplet._jsonl_ipc import send_jsonl_line as _send_line
 from looplet.protocol_context import remaining_deadline
 from looplet.types import RunEnvelope
 
@@ -94,10 +96,6 @@ class StateServiceError(RuntimeError):
         self.effect_unknown = effect_unknown
 
 
-def _send_line(sock: socket.socket, obj: dict[str, Any]) -> None:
-    sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
-
-
 def _send_error(sock: socket.socket, rid: Any, message: str) -> None:
     try:
         _send_line(sock, {"id": rid, "error": {"message": message}})
@@ -105,31 +103,16 @@ def _send_error(sock: socket.socket, rid: Any, message: str) -> None:
         pass
 
 
-class _LineReader:
+class _LineReader(JsonlLineReader):
     """Buffered line reader over a stream socket (one per connection)."""
 
     def __init__(self, sock: socket.socket, *, max_message_bytes: int = 16 * 1024 * 1024) -> None:
-        self._sock = sock
-        self._buf = b""
-        self._max_message_bytes = max_message_bytes
-
-    def readline(self) -> str | None:
-        while b"\n" not in self._buf:
-            if len(self._buf) > self._max_message_bytes:
-                raise StateServiceError("state service frame exceeded max_message_bytes")
-            chunk = self._sock.recv(65536)
-            if not chunk:
-                if self._buf:
-                    if len(self._buf) > self._max_message_bytes:
-                        raise StateServiceError("state service frame exceeded max_message_bytes")
-                    line, self._buf = self._buf, b""
-                    return line.decode("utf-8")
-                return None
-            self._buf += chunk
-        line, _, self._buf = self._buf.partition(b"\n")
-        if len(line) > self._max_message_bytes:
-            raise StateServiceError("state service frame exceeded max_message_bytes")
-        return line.decode("utf-8")
+        super().__init__(
+            sock,
+            max_message_bytes=max_message_bytes,
+            error_type=StateServiceError,
+            frame_label="state service frame",
+        )
 
 
 # ── server ────────────────────────────────────────────────────

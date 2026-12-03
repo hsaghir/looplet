@@ -13,6 +13,8 @@ from looplet._backend_common import (
     _capture_response,
     _close_async_stream,
     _ConversationBackend,
+    _iter_history_entries,
+    _register_pending_tool_call,
     _resolve_backends_callable,
     _resolve_image_url,
     _resolve_max_tokens,
@@ -73,63 +75,31 @@ def _translate_responses_slice(
     items: list[dict[str, Any]],
     pending: set[str],
 ) -> None:
-    from looplet.result_projection import model_result_payload
-
-    for message in messages:
-        content = message.get("content", "")
-        metadata = message.get("metadata", {})
-        role = message["role"]
-        result = message.get("tool_result")
-        if result is not None:
-            call_id = result.get("call_id") or metadata.get("tool_call_id")
-            res_meta = result.get("metadata", {}) or {}
-            exec_status = res_meta.get("execution_status")
-            payload = model_result_payload(
-                result.get("data"),
-                error=result.get("error"),
-                error_kind=result.get("error_kind"),
-                error_retriable=result.get("error_retriable"),
-                execution_status=(
-                    exec_status if isinstance(exec_status, str) and exec_status else None
-                ),
-                result_key=result.get("result_key"),
-                warnings=result.get("warnings"),
-                delivery=res_meta.get("model_projection", {}).get("delivery"),
+    for kind, value in _iter_history_entries(messages, pending):
+        if kind == "tool_result":
+            call_id, _tool_name, payload = value
+            items.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": json.dumps(payload, ensure_ascii=False),
+                }
             )
-            rendered = json.dumps(payload, ensure_ascii=False)
-            if call_id in pending:
-                pending.remove(call_id)
-                items.append(
-                    {
-                        "type": "function_call_output",
-                        "call_id": call_id,
-                        "output": rendered,
-                    }
-                )
-            else:
-                if pending:
-                    raise TerminalLLMError(
-                        "Unpaired provider tool result", termination_reason="unsupported_context"
-                    )
-                items.append(
-                    {
-                        "type": "message",
-                        "role": "user",
-                        "content": f"[TOOL RESULT {result['tool']}] {rendered}",
-                    }
-                )
             continue
-        if metadata.get("kind") == "compaction_boundary" or role == "system":
+        if kind == "unpaired_tool_result":
+            tool_name, payload = value
             items.append(
                 {
                     "type": "message",
                     "role": "user",
-                    "content": "[PRIOR CONTEXT, NOT VERIFIED FACTS] " + str(content),
+                    "content": f"[TOOL RESULT {tool_name}] {json.dumps(payload, ensure_ascii=False)}",
                 }
             )
             continue
-        if role != "user" and metadata.get("origin") not in {"model", "host"}:
+        if kind == "prior_context":
+            items.append({"type": "message", "role": "user", "content": value})
             continue
+        role, content = value
         if role == "user":
             items.append(
                 {"type": "message", "role": "user", "content": _responses_user_content(content)}
@@ -151,12 +121,7 @@ def _translate_responses_slice(
                     }
                 )
             elif btype == "tool_use":
-                identifier = block.get("id")
-                if not isinstance(identifier, str) or not identifier or identifier in pending:
-                    raise TerminalLLMError(
-                        "Invalid provider tool identifier", termination_reason="unsupported_context"
-                    )
-                pending.add(identifier)
+                identifier = _register_pending_tool_call(pending, block.get("id"))
                 items.append(
                     {
                         "type": "function_call",

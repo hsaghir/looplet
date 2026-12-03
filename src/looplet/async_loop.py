@@ -60,6 +60,8 @@ from looplet.loop import (
 )
 from looplet.native_tools import NativeToolPolicy
 from looplet.scaffolding import (
+    MAX_LLM_RETRIES,
+    RETRY_BACKOFF_BASE,
     LLMResult,
 )
 from looplet.scaffolding import (
@@ -76,11 +78,6 @@ __all__ = [
     "async_composable_loop",
     "async_llm_call",
 ]
-
-
-# ── Retry constants (mirror scaffolding.py) ──────────────────────
-MAX_LLM_RETRIES = 2
-RETRY_BACKOFF_BASE = 1.0
 
 
 class _NestedModelRequest:

@@ -176,13 +176,7 @@ class FileSkillStore:
     """
 
     def __init__(self, *roots: str | Path | Iterable[str | Path]) -> None:
-        if len(roots) == 1 and not isinstance(roots[0], (str, Path)):
-            root_iter = list(cast(Iterable[str | Path], roots[0]))
-        else:
-            root_iter = [cast(str | Path, root) for root in roots]
-        if not root_iter:
-            raise ValueError("FileSkillStore requires at least one root path")
-        self.roots = [Path(root) for root in root_iter]
+        self.roots = _coerce_skill_roots(roots, caller="FileSkillStore")
         self._skills: dict[str, Skill] = {}
         self.refresh()
 
@@ -231,17 +225,7 @@ class FileSkillStore:
         return [skill.card() for _, _, skill in scored[: max(0, limit)]]
 
     def _iter_skill_files(self) -> list[Path]:
-        files: set[Path] = set()
-        for root in self.roots:
-            if root.is_file() and root.name == "SKILL.md":
-                files.add(root)
-                continue
-            direct = root / "SKILL.md"
-            if direct.is_file():
-                files.add(direct)
-            if root.is_dir():
-                files.update(root.rglob("SKILL.md"))
-        return sorted(files, key=lambda p: str(p))
+        return _iter_skill_files(self.roots)
 
 
 class SkillManager:
@@ -569,6 +553,64 @@ def _score_skill(skill: Skill, terms: list[str]) -> int:
         if term in body:
             score += 1
     return score
+
+
+def _coerce_skill_roots(
+    roots: tuple[str | Path | Iterable[str | Path], ...],
+    *,
+    caller: str,
+) -> list[Path]:
+    if len(roots) == 1 and not isinstance(roots[0], (str, Path)):
+        root_iter = list(cast(Iterable[str | Path], roots[0]))
+    else:
+        root_iter = [cast(str | Path, root) for root in roots]
+    if not root_iter:
+        raise ValueError(f"{caller} requires at least one root path")
+    return [Path(root) for root in root_iter]
+
+
+def _iter_skill_files(roots: Iterable[Path], *, resolve: bool = False) -> list[Path]:
+    files: set[Path] = set()
+    for root in roots:
+        if root.is_file() and root.name == "SKILL.md":
+            files.add(root.resolve() if resolve else root)
+            continue
+        direct = root / "SKILL.md"
+        if direct.is_file():
+            files.add(direct.resolve() if resolve else direct)
+        if root.is_dir():
+            files.update(path.resolve() if resolve else path for path in root.rglob("SKILL.md"))
+    return sorted(files, key=lambda path: str(path))
+
+
+def _resolve_skill_file(
+    root: str | Path,
+    *,
+    missing_message: str = "Skill bundle root has no SKILL.md",
+    resolve: bool = True,
+) -> Path:
+    path = Path(root)
+    if path.is_file():
+        if path.name != "SKILL.md":
+            raise ValueError(f"Expected SKILL.md, got {path}")
+        return path.resolve() if resolve else path
+    skill_file = path / "SKILL.md"
+    if not skill_file.is_file():
+        raise FileNotFoundError(f"{missing_message}: {path}")
+    return skill_file.resolve() if resolve else skill_file
+
+
+def _resolve_inside_root(
+    root: Path,
+    relative: str | Path,
+    *,
+    message: str = "Bundle entrypoint must stay inside bundle root",
+) -> Path:
+    resolved_root = root.resolve()
+    target = (resolved_root / relative).resolve()
+    if not target.is_relative_to(resolved_root):
+        raise ValueError(f"{message}: {target}")
+    return target
 
 
 def build_skill_manager_for_workspace(

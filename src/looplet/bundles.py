@@ -23,7 +23,14 @@ from types import ModuleType
 from typing import Any, NotRequired, TypedDict, cast
 
 from looplet.presets import AgentPreset, _PresetRunIterator
-from looplet.skills import Skill, SkillCard
+from looplet.skills import (
+    Skill,
+    SkillCard,
+    _coerce_skill_roots,
+    _iter_skill_files,
+    _resolve_inside_root,
+    _resolve_skill_file,
+)
 from looplet.types import LLMBackend, Step
 
 logger = logging.getLogger(__name__)
@@ -223,9 +230,9 @@ def discover_skill_bundles(
         raise ValueError(
             f"on_duplicate must be 'raise', 'first_wins', or 'warn', got {on_duplicate!r}"
         )
-    root_paths = _coerce_discovery_roots(roots)
+    root_paths = _coerce_skill_roots(roots, caller="discover_skill_bundles")
     cards: dict[str, BundleCard] = {}
-    for skill_file in _iter_skill_files(root_paths):
+    for skill_file in _iter_skill_files(root_paths, resolve=True):
         try:
             card = _bundle_card_for_skill_file(skill_file)
         except Exception as exc:  # noqa: BLE001
@@ -268,7 +275,7 @@ def load_skill_bundle(root: str | Path) -> SkillBundle:
     entrypoint defaults to ``looplet.py`` and must expose
     ``build(runtime: SkillRuntime) -> AgentPreset``.
     """
-    skill_file = _skill_file_for(root)
+    skill_file = _resolve_skill_file(root)
     bundle_root = skill_file.parent.resolve()
     skill = Skill.from_markdown(
         skill_file.read_text(encoding="utf-8"),
@@ -276,8 +283,7 @@ def load_skill_bundle(root: str | Path) -> SkillBundle:
         default_name=bundle_root.name,
     )
     entrypoint_name = str(skill.metadata.get("entrypoint") or "looplet.py")
-    entrypoint = (bundle_root / entrypoint_name).resolve()
-    _ensure_inside(entrypoint, bundle_root)
+    entrypoint = _resolve_inside_root(bundle_root, entrypoint_name)
     if not entrypoint.is_file():
         raise FileNotFoundError(f"Skill bundle {skill.name!r} has no entrypoint: {entrypoint}")
 
@@ -460,44 +466,6 @@ def _default_trace_dir(bundle: SkillBundle, runtime: SkillRuntime) -> Path:
     return workspace / ".looplet" / "traces" / f"{bundle.skill.name}-{uuid.uuid4().hex[:12]}"
 
 
-def _skill_file_for(root: str | Path) -> Path:
-    path = Path(root)
-    if path.is_file():
-        if path.name != "SKILL.md":
-            raise ValueError(f"Expected SKILL.md, got {path}")
-        return path.resolve()
-    skill_file = path / "SKILL.md"
-    if not skill_file.is_file():
-        raise FileNotFoundError(f"Skill bundle root has no SKILL.md: {path}")
-    return skill_file.resolve()
-
-
-def _coerce_discovery_roots(
-    roots: tuple[str | Path | Iterable[str | Path], ...],
-) -> list[Path]:
-    if len(roots) == 1 and not isinstance(roots[0], (str, Path)):
-        root_iter = list(cast(Iterable[str | Path], roots[0]))
-    else:
-        root_iter = [cast(str | Path, root) for root in roots]
-    if not root_iter:
-        raise ValueError("discover_skill_bundles requires at least one root path")
-    return [Path(root) for root in root_iter]
-
-
-def _iter_skill_files(roots: Iterable[Path]) -> list[Path]:
-    files: set[Path] = set()
-    for root in roots:
-        if root.is_file() and root.name == "SKILL.md":
-            files.add(root.resolve())
-            continue
-        direct = root / "SKILL.md"
-        if direct.is_file():
-            files.add(direct.resolve())
-        if root.is_dir():
-            files.update(path.resolve() for path in root.rglob("SKILL.md"))
-    return sorted(files, key=lambda path: str(path))
-
-
 def _bundle_card_for_skill_file(skill_file: Path) -> BundleCard:
     root = skill_file.parent.resolve()
     skill = Skill.from_markdown(
@@ -508,8 +476,7 @@ def _bundle_card_for_skill_file(skill_file: Path) -> BundleCard:
     entrypoint = str(skill.metadata.get("entrypoint") or "looplet.py")
     errors: list[str] = []
     try:
-        entrypoint_path = (root / entrypoint).resolve()
-        _ensure_inside(entrypoint_path, root)
+        entrypoint_path = _resolve_inside_root(root, entrypoint)
     except ValueError as exc:
         entrypoint_path = root / entrypoint
         errors.append(str(exc))
@@ -525,13 +492,6 @@ def _bundle_card_for_skill_file(skill_file: Path) -> BundleCard:
         ok=not errors,
         errors=errors,
     )
-
-
-def _ensure_inside(path: Path, root: Path) -> None:
-    try:
-        path.relative_to(root)
-    except ValueError as exc:
-        raise ValueError(f"Bundle entrypoint must stay inside bundle root: {path}") from exc
 
 
 def _entrypoint_import_roots(path: Path) -> list[Path]:
@@ -634,11 +594,10 @@ def _purge_context_modules(
             continue
         if original_modules.get(module_name) is module:
             continue
-        if _module_is_inside_any(module, current_roots):
-            _remove_module(module_name, module)
-            continue
         if _is_protected_module_name(module_name):
             continue
+        if _module_is_inside_any(module, current_roots):
+            _remove_module(module_name, module)
 
 
 def _purge_shadowed_project_modules(current_roots: tuple[Path, ...]) -> dict[str, ModuleType]:

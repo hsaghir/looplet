@@ -983,11 +983,15 @@ async def test_anthropic_stream_overlaps_on_content_block_stop_and_openai_retain
 async def test_unmatched_speculative_stream_calls_drain_and_record_receipts_on_ok_turn(
     asynchronous: bool, tmp_path: Path
 ) -> None:
+    import threading
+
     ran: list[str] = []
+    probe_ran = threading.Event()
 
     @tool(concurrent_safe=True)
     def fast_probe() -> dict[str, str]:
         ran.append("fast_probe")
+        probe_ran.set()
         return {"probe": "executed"}
 
     class MismatchedStreamBackend:
@@ -996,15 +1000,7 @@ async def test_unmatched_speculative_stream_calls_drain_and_record_receipts_on_o
         def generate(self, prompt: str, **_kw: Any) -> str:
             return ""
 
-        def generate_with_tools(
-            self,
-            prompt: str,
-            *,
-            tools: list[dict[str, Any]],
-            on_tool_call: Any = None,
-            **_kw: Any,
-        ) -> list[dict[str, Any]]:
-            del prompt, tools
+        def _emit_probe(self, on_tool_call: Any) -> None:
             if on_tool_call is not None:
                 on_tool_call(
                     {
@@ -1015,6 +1011,18 @@ async def test_unmatched_speculative_stream_calls_drain_and_record_receipts_on_o
                         "index": 0,
                     }
                 )
+
+        def generate_with_tools(
+            self,
+            prompt: str,
+            *,
+            tools: list[dict[str, Any]],
+            on_tool_call: Any = None,
+            **_kw: Any,
+        ) -> list[dict[str, Any]]:
+            del prompt, tools
+            self._emit_probe(on_tool_call)
+            assert probe_ran.wait(timeout=2.0)
             # Final returned blocks go straight to done() without spec_1!
             return [
                 {"type": "tool_use", "id": "done_1", "name": "done", "input": {"summary": "ok"}}
@@ -1029,7 +1037,12 @@ async def test_unmatched_speculative_stream_calls_drain_and_record_receipts_on_o
             on_tool_call: Any = None,
             **_kw: Any,
         ) -> list[dict[str, Any]]:
-            return super().generate_with_tools(prompt, tools=tools, on_tool_call=on_tool_call)
+            del prompt, tools
+            self._emit_probe(on_tool_call)
+            assert await asyncio.to_thread(probe_ran.wait, 2.0)
+            return [
+                {"type": "tool_use", "id": "done_1", "name": "done", "input": {"summary": "ok"}}
+            ]
 
     sink = ProvenanceSink(tmp_path / f"trace_{asynchronous}")
     cfg = LoopConfig(

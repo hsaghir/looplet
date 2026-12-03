@@ -110,6 +110,17 @@ def _emit(out: TextIO, payload: dict[str, Any]) -> None:
     out.flush()
 
 
+def _emit_error(out: TextIO, exc: BaseException) -> None:
+    _emit(
+        out,
+        {
+            "event": "error",
+            "message": f"{type(exc).__name__}: {exc}",
+            "trace": traceback.format_exc(),
+        },
+    )
+
+
 def _json_default(obj: Any) -> Any:
     if hasattr(obj, "to_dict"):
         return obj.to_dict()
@@ -421,11 +432,14 @@ class RPCServer:
         self.backend = fn(**kwargs)
         _emit(self.out_stream, {"event": "ready", "backend": factory})
 
-    def cmd_run(self, msg: dict[str, Any]) -> None:
+    def _require_ready_for(self, command: str) -> None:
         if self.preset is None:
-            raise ValueError("call load_workspace before run")
+            raise ValueError(f"call load_workspace before {command}")
         if self.backend is None:
-            raise ValueError("call set_backend before run")
+            raise ValueError(f"call set_backend before {command}")
+
+    def cmd_run(self, msg: dict[str, Any]) -> None:
+        self._require_ready_for("run")
         task = msg.get("task") or {}
         max_steps = self._parse_max_steps(msg)
         self._execute_run(
@@ -444,10 +458,7 @@ class RPCServer:
         as ``initial_checkpoint`` so the continuation restores the saved
         session log and resumes at step ``N+1``.
         """
-        if self.preset is None:
-            raise ValueError("call load_workspace before resume")
-        if self.backend is None:
-            raise ValueError("call set_backend before resume")
+        self._require_ready_for("resume")
         ref = msg.get("checkpoint")
         if not ref:
             raise ValueError("resume requires 'checkpoint' (an id or a path)")
@@ -546,14 +557,7 @@ class RPCServer:
         try:
             self._fresh_preset()
         except Exception as exc:
-            _emit(
-                self.out_stream,
-                {
-                    "event": "error",
-                    "message": f"{type(exc).__name__}: {exc}",
-                    "trace": traceback.format_exc(),
-                },
-            )
+            _emit_error(self.out_stream, exc)
             _emit(
                 self.out_stream,
                 {
@@ -661,28 +665,14 @@ class RPCServer:
             # Emit the diagnostic error frame, then fall through to the
             # terminal ``done`` frame with ``stop_reason="error"`` so every
             # run ends with exactly one ``done`` an orchestrator can await.
-            _emit(
-                self.out_stream,
-                {
-                    "event": "error",
-                    "message": f"{type(exc).__name__}: {exc}",
-                    "trace": traceback.format_exc(),
-                },
-            )
+            _emit_error(self.out_stream, exc)
             errored = True
         finally:
             try:
                 if iterator is not None:
                     iterator.close()
             except Exception as exc:
-                _emit(
-                    self.out_stream,
-                    {
-                        "event": "error",
-                        "message": f"{type(exc).__name__}: {exc}",
-                        "trace": traceback.format_exc(),
-                    },
-                )
+                _emit_error(self.out_stream, exc)
                 errored = True
             finally:
                 self.preset.config = original_config

@@ -1461,7 +1461,10 @@ def _patch_new_runtime(
     )
     produced_preset = SimpleNamespace(
         config=config,
-        tools=SimpleNamespace(_tools={"done": object(), "fetch_url": object()}),
+        tools=SimpleNamespace(
+            _tools={"done": object(), "fetch_url": object()},
+            tool_names=["done", "fetch_url"],
+        ),
         close=lambda: closed.append("produced"),
     )
     observed: dict[str, object] = {"closed": closed}

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import time
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
+from looplet.session import SessionLog
 from looplet.telemetry import (
     MetricsCollector,
     MetricsHook,
@@ -15,7 +15,7 @@ from looplet.telemetry import (
     Tracer,
     TracingHook,
 )
-from looplet.types import Step, ToolCall, ToolResult
+from looplet.types import DefaultState, Step, ToolCall, ToolResult
 
 # ── Helpers ────────────────────────────────────────────────────────
 
@@ -200,29 +200,31 @@ class TestTracingHook:
     def test_pre_prompt_creates_span(self) -> None:
         tracer = Tracer()
         hook = TracingHook(tracer=tracer)
-        hook.pre_prompt(MagicMock(), MagicMock(), MagicMock(), 1)
+        hook.pre_prompt(DefaultState(), SessionLog(), None, 1)
         assert tracer.current_span is not None
 
     def test_pre_prompt_span_name_contains_step_info(self) -> None:
         tracer = Tracer()
         hook = TracingHook(tracer=tracer)
-        hook.pre_prompt(MagicMock(), MagicMock(), MagicMock(), 1)
+        hook.pre_prompt(DefaultState(), SessionLog(), None, 1)
         assert tracer.current_span is not None
 
     def test_post_dispatch_creates_tool_span(self) -> None:
         tracer = Tracer()
         hook = TracingHook(tracer=tracer)
-        hook.pre_prompt(MagicMock(), MagicMock(), MagicMock(), 1)
+        state, log = DefaultState(), SessionLog()
+        hook.pre_prompt(state, log, None, 1)
         step = _make_step(1, "search")
-        hook.post_dispatch(MagicMock(), MagicMock(), step.tool_call, step.tool_result, 1)
+        hook.post_dispatch(state, log, step.tool_call, step.tool_result, 1)
         # Should have created and ended a tool span
         assert tracer.root_spans or tracer.current_span is not None
 
     def test_on_loop_end_ends_root_span(self) -> None:
         tracer = Tracer()
         hook = TracingHook(tracer=tracer)
-        hook.pre_prompt(MagicMock(), MagicMock(), MagicMock(), 1)
-        hook.on_loop_end(MagicMock(), MagicMock(), MagicMock(), MagicMock())
+        state, log = DefaultState(), SessionLog()
+        hook.pre_prompt(state, log, None, 1)
+        hook.on_loop_end(state, log, None, None)
         if tracer.root_spans:
             assert tracer.root_spans[0].end_time is not None
 
@@ -230,25 +232,26 @@ class TestTracingHook:
         tracer = Tracer()
         hook = TracingHook(tracer=tracer)
         step = _make_step(1, "search")
-        result = hook.pre_dispatch(MagicMock(), MagicMock(), step.tool_call, 1)
+        result = hook.pre_dispatch(DefaultState(), SessionLog(), step.tool_call, 1)
         assert result is None
 
     def test_check_done_returns_none(self) -> None:
         tracer = Tracer()
         hook = TracingHook(tracer=tracer)
-        assert hook.check_done(MagicMock(), MagicMock(), MagicMock(), 1) is None
+        assert hook.check_done(DefaultState(), SessionLog(), None, 1) is None
 
     def test_should_stop_returns_false(self) -> None:
         tracer = Tracer()
         hook = TracingHook(tracer=tracer)
-        assert hook.should_stop(MagicMock(), 1, 0) is False
+        assert hook.should_stop(DefaultState(), 1, 0) is False
 
     def test_tool_span_has_tool_name_attribute(self) -> None:
         tracer = Tracer()
         hook = TracingHook(tracer=tracer)
-        hook.pre_prompt(MagicMock(), MagicMock(), MagicMock(), 1)
+        state, log = DefaultState(), SessionLog()
+        hook.pre_prompt(state, log, None, 1)
         step = _make_step(1, "query")
-        hook.post_dispatch(MagicMock(), MagicMock(), step.tool_call, step.tool_result, 1)
+        hook.post_dispatch(state, log, step.tool_call, step.tool_result, 1)
         # After post_dispatch, a child span with the tool name should have been created
         current = tracer.current_span
         if current and current.children:
@@ -257,9 +260,10 @@ class TestTracingHook:
     def test_error_step_sets_error_status(self) -> None:
         tracer = Tracer()
         hook = TracingHook(tracer=tracer)
-        hook.pre_prompt(MagicMock(), MagicMock(), MagicMock(), 1)
+        state, log = DefaultState(), SessionLog()
+        hook.pre_prompt(state, log, None, 1)
         step = _make_step(1, "search", error="connection failed")
-        hook.post_dispatch(MagicMock(), MagicMock(), step.tool_call, step.tool_result, 1)
+        hook.post_dispatch(state, log, step.tool_call, step.tool_result, 1)
         # step span should have error info recorded
 
 
@@ -362,7 +366,7 @@ class TestMetricsHook:
         collector = MetricsCollector()
         hook = MetricsHook(collector=collector)
         step = _make_step(1, "search")
-        hook.post_dispatch(MagicMock(), MagicMock(), step.tool_call, step.tool_result, 1)
+        hook.post_dispatch(DefaultState(), SessionLog(), step.tool_call, step.tool_result, 1)
         assert collector.total_steps == 1
         assert collector.tool_call_histogram.get("search", 0) == 1
 
@@ -370,42 +374,43 @@ class TestMetricsHook:
         collector = MetricsCollector()
         hook = MetricsHook(collector=collector)
         step = _make_step(1, "search", error="fail")
-        hook.post_dispatch(MagicMock(), MagicMock(), step.tool_call, step.tool_result, 1)
+        hook.post_dispatch(DefaultState(), SessionLog(), step.tool_call, step.tool_result, 1)
         assert collector.total_errors == 1
 
     def test_hook_no_error_when_no_error(self) -> None:
         collector = MetricsCollector()
         hook = MetricsHook(collector=collector)
         step = _make_step(1, "search")
-        hook.post_dispatch(MagicMock(), MagicMock(), step.tool_call, step.tool_result, 1)
+        hook.post_dispatch(DefaultState(), SessionLog(), step.tool_call, step.tool_result, 1)
         assert collector.total_errors == 0
 
     def test_hook_multiple_steps_accumulate(self) -> None:
         collector = MetricsCollector()
         hook = MetricsHook(collector=collector)
+        state, log = DefaultState(), SessionLog()
         for i in range(1, 6):
             s = _make_step(i, "search")
-            hook.post_dispatch(MagicMock(), MagicMock(), s.tool_call, s.tool_result, i)
+            hook.post_dispatch(state, log, s.tool_call, s.tool_result, i)
         assert collector.total_steps == 5
         assert collector.tool_call_histogram["search"] == 5
 
     def test_pre_dispatch_returns_none(self) -> None:
         hook = MetricsHook(collector=MetricsCollector())
         step = _make_step(1, "search")
-        result = hook.pre_dispatch(MagicMock(), MagicMock(), step.tool_call, 1)
+        result = hook.pre_dispatch(DefaultState(), SessionLog(), step.tool_call, 1)
         assert result is None
 
     def test_check_done_returns_none(self) -> None:
         hook = MetricsHook(collector=MetricsCollector())
-        assert hook.check_done(MagicMock(), MagicMock(), MagicMock(), 1) is None
+        assert hook.check_done(DefaultState(), SessionLog(), None, 1) is None
 
     def test_should_stop_returns_false(self) -> None:
         hook = MetricsHook(collector=MetricsCollector())
-        assert hook.should_stop(MagicMock(), 1, 0) is False
+        assert hook.should_stop(DefaultState(), 1, 0) is False
 
     def test_pre_prompt_noop(self) -> None:
         hook = MetricsHook(collector=MetricsCollector())
-        result = hook.pre_prompt(MagicMock(), MagicMock(), MagicMock(), 1)
+        result = hook.pre_prompt(DefaultState(), SessionLog(), None, 1)
         assert result is None
 
     def test_on_event_increments_total_llm_calls(self) -> None:
@@ -426,14 +431,14 @@ class TestMetricsHook:
 
     def test_on_loop_end_noop(self) -> None:
         hook = MetricsHook(collector=MetricsCollector())
-        result = hook.on_loop_end(MagicMock(), MagicMock(), MagicMock(), MagicMock())
+        result = hook.on_loop_end(DefaultState(), SessionLog(), None, None)
         assert result == 0
 
     def test_hook_records_classification_for_done_tool(self) -> None:
         collector = MetricsCollector()
         hook = MetricsHook(collector=collector)
         step = _make_step(1, "done")
-        hook.post_dispatch(MagicMock(), MagicMock(), step.tool_call, step.tool_result, 1)
+        hook.post_dispatch(DefaultState(), SessionLog(), step.tool_call, step.tool_result, 1)
         assert "done" in collector.tool_call_histogram
 
     def test_trajectory_persists_and_serializes_spans(self, tmp_path) -> None:

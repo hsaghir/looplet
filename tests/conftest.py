@@ -7,11 +7,47 @@ fixtures around it.
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
 
+from looplet.cartridge.scaffold import scaffold_cartridge
 from looplet.testing import MockLLMBackend
+
+
+@pytest.fixture
+def rpc_greet_cartridge(tmp_path: Path) -> Path:
+    """Scaffold a minimal cartridge with a schema-typed ``greet`` tool."""
+    ws = scaffold_cartridge(tmp_path / "w.workspace", name="w", tools=["greet"])
+    (ws / "tools" / "greet" / "tool.yaml").write_text(
+        "name: greet\n"
+        "description: |-\n"
+        "  Greet someone by name.\n"
+        "parameters:\n"
+        "  name:\n"
+        "    type: string\n"
+        "    description: The name to greet.\n"
+    )
+    (ws / "tools" / "greet" / "execute.py").write_text(
+        "def execute(ctx, *, name):\n    return {'greeting': f'Hi {name}'}\n"
+    )
+    return ws
+
+
+@pytest.fixture
+def register_factory_module(monkeypatch: pytest.MonkeyPatch):
+    """Register a temporary ``module:build`` factory in ``sys.modules``."""
+
+    def _register(module_name: str, build: Any) -> str:
+        module = ModuleType(module_name)
+        setattr(module, "build", build)
+        monkeypatch.setitem(sys.modules, module_name, module)
+        return f"{module_name}:build"
+
+    return _register
 
 
 @pytest.fixture

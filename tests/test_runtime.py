@@ -946,20 +946,34 @@ async def test_runtime_rejects_concurrent_async_runs_on_shared_preset() -> None:
         runtime.close()
 
 
-def test_runtime_close_cancels_active_handle() -> None:
+def test_runtime_close_cancels_active_handle(monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Event
+
+    from looplet.types import CancelToken
+
+    started = Event()
+    cancelled = Event()
+    orig_cancel = CancelToken.cancel
+
+    def _track_cancel(self: CancelToken, reason: str = "cancelled") -> None:
+        orig_cancel(self, reason)
+        cancelled.set()
+
+    monkeypatch.setattr(CancelToken, "cancel", _track_cancel)
+
     class SlowBackend:
         def generate(self, prompt, **kwargs):
-            import time
-
-            time.sleep(0.2)
+            started.set()
+            assert cancelled.wait(timeout=2)
             return '{"tool":"done","args":{"summary":"ok"}}'
 
     runtime = AgentRuntime(_preset(use_native_tools=False))
     handle = runtime.start(SlowBackend())
-    report = runtime.close(timeout=1)
+    assert started.wait(timeout=2)
+    report = runtime.close(timeout=2)
 
     assert not report.errors
-    assert handle.result(timeout=1).status in {RunStatus.CANCELLED, RunStatus.COMPLETED}
+    assert handle.result(timeout=1).status is RunStatus.CANCELLED
 
 
 def test_runtime_start_returns_handle() -> None:

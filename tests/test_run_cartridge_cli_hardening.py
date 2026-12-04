@@ -6,9 +6,7 @@ import argparse
 import json
 import os
 import shutil
-import sys
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 
@@ -94,7 +92,7 @@ def test_missing_project_root_fails_before_backend(
     "completed, allow_incomplete", [(True, False), (False, False), (False, True)]
 )
 def test_cli_runs_python_factory_without_packaging(
-    tmp_path, monkeypatch, capsys, json_output, completed, allow_incomplete
+    tmp_path, register_factory_module, capsys, json_output, completed, allow_incomplete
 ):
     from looplet import minimal_preset
 
@@ -114,12 +112,10 @@ def test_cli_runs_python_factory_without_packaging(
         preset.owned_resources.append(Resource())
         return preset
 
-    module = ModuleType("test_cli_python_factory")
-    module.build = build
-    monkeypatch.setitem(sys.modules, module.__name__, module)
+    factory_ref = register_factory_module("test_cli_python_factory", build)
     arguments = [
         "run",
-        f"{module.__name__}:build",
+        factory_ref,
         "finish",
         "--project-root",
         str(tmp_path),
@@ -143,7 +139,7 @@ def test_cli_runs_python_factory_without_packaging(
         assert json.loads(output.out)["completed"] is completed
         assert json.loads(output.out)["grading_status"] == "not_graded"
     else:
-        assert f"{module.__name__}:build" in output.out
+        assert factory_ref in output.out
         if completed:
             assert "completed; not graded" in output.out
 
@@ -151,7 +147,7 @@ def test_cli_runs_python_factory_without_packaging(
 @pytest.mark.parametrize("json_output", [False, True])
 @pytest.mark.parametrize("passed", [False, True])
 def test_python_factory_reports_grading_separately_from_completion(
-    tmp_path, monkeypatch, capsys, json_output, passed
+    tmp_path, register_factory_module, capsys, json_output, passed
 ):
     from looplet import EvalHook, minimal_preset
 
@@ -166,12 +162,10 @@ def test_python_factory_reports_grading_separately_from_completion(
         preset.hooks.append(EvalHook(evaluators=[eval_summary], expected={"summary": "expected"}))
         return preset
 
-    module = ModuleType("test_cli_python_grading")
-    module.build = build
-    monkeypatch.setitem(sys.modules, module.__name__, module)
+    factory_ref = register_factory_module("test_cli_python_grading", build)
     arguments = [
         "run",
-        f"{module.__name__}:build",
+        factory_ref,
         "finish",
         "--project-root",
         str(tmp_path),
@@ -194,7 +188,9 @@ def test_python_factory_reports_grading_separately_from_completion(
 
 
 @pytest.mark.parametrize("json_output", [False, True])
-def test_cli_replays_python_factory_without_packaging(tmp_path, monkeypatch, capsys, json_output):
+def test_cli_replays_python_factory_without_packaging(
+    tmp_path, monkeypatch, register_factory_module, capsys, json_output
+):
     from looplet import minimal_preset
 
     workspaces = []
@@ -209,15 +205,13 @@ def test_cli_replays_python_factory_without_packaging(tmp_path, monkeypatch, cap
 
         return minimal_preset(tools=[done], max_steps=runtime.max_steps, validate=True)
 
-    module = ModuleType("test_cli_python_replay")
-    module.build = build
-    monkeypatch.setitem(sys.modules, module.__name__, module)
+    factory_ref = register_factory_module("test_cli_python_replay", build)
     trace = tmp_path / "captured run"
     assert (
         main(
             [
                 "run",
-                f"{module.__name__}:build",
+                factory_ref,
                 "finish",
                 "--project-root",
                 str(tmp_path),
@@ -243,7 +237,7 @@ def test_cli_replays_python_factory_without_packaging(tmp_path, monkeypatch, cap
         "replay",
         str(trace),
         "--factory",
-        f"{module.__name__}:build",
+        factory_ref,
         "--workspace",
         str(workspace),
     ]
@@ -260,7 +254,7 @@ def test_cli_replays_python_factory_without_packaging(tmp_path, monkeypatch, cap
     if json_output:
         assert json.loads(output.out)["completed"] is True
     else:
-        assert f"{module.__name__}:build" in output.out
+        assert factory_ref in output.out
 
     rejected_workspace = tmp_path / "rejected replay"
     assert (
@@ -269,7 +263,7 @@ def test_cli_replays_python_factory_without_packaging(tmp_path, monkeypatch, cap
                 "replay",
                 str(trace),
                 "--factory",
-                f"{module.__name__}:build",
+                factory_ref,
                 "--evals",
                 str(tmp_path / "evals.py"),
                 "--workspace",

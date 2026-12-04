@@ -662,7 +662,7 @@ async def test_speculative_streaming_overlaps_with_observer_hooks_and_blocks_on_
             yield chunks[0]
             if turn_no == 1:
                 yield chunks[1]
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0)
                 observed_during_stream.append(tool_started.is_set())
 
         return agen()

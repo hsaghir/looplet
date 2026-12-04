@@ -29,7 +29,6 @@ from typing import Any
 
 import pytest
 
-from looplet.cartridge.scaffold import scaffold_cartridge
 from looplet.done_steps import done_output, last_accepted_done
 from looplet.hook_decision import HookDecision
 from looplet.rpc import STOP_REASONS, RPCServer, StopReason, map_stop_reason
@@ -112,27 +111,7 @@ class _CancelAfterFirstStep:
 # ── harness ──────────────────────────────────────────────────────────
 
 
-def _scaffold(tmp_path: Path) -> Path:
-    ws = scaffold_cartridge(tmp_path / "w.workspace", name="w", tools=["greet"])
-    # Declare the `name` parameter so the dispatcher accepts greet (an empty
-    # ``parameters: {}`` would reject every call with a VALIDATION error).
-    (ws / "tools" / "greet" / "tool.yaml").write_text(
-        "name: greet\n"
-        "description: |-\n"
-        "  Greet someone by name.\n"
-        "parameters:\n"
-        "  name:\n"
-        "    type: string\n"
-        "    description: The name to greet.\n"
-    )
-    (ws / "tools" / "greet" / "execute.py").write_text(
-        "def execute(ctx, *, name):\n    return {'greeting': f'Hi {name}'}\n"
-    )
-    return ws
-
-
-def _load(tmp_path: Path, *, backend: Any) -> tuple[RPCServer, io.StringIO]:
-    ws = _scaffold(tmp_path)
+def _load(ws: Path, tmp_path: Path, *, backend: Any) -> tuple[RPCServer, io.StringIO]:
     out = io.StringIO()
     server = RPCServer(in_stream=io.StringIO(""), out_stream=out)
     server.cmd_load_workspace({"path": str(ws), "runtime": {"workspace": str(tmp_path)}})
@@ -154,8 +133,10 @@ def _done_frame(out: io.StringIO) -> dict:
 # ── AC-2: each termination path maps to the right stop_reason ────────
 
 
-def test_done_sentinel_maps_to_done_and_surfaces_output(tmp_path: Path) -> None:
-    server, out = _load(tmp_path, backend=make_done_backend())
+def test_done_sentinel_maps_to_done_and_surfaces_output(
+    tmp_path: Path, rpc_greet_cartridge: Path
+) -> None:
+    server, out = _load(rpc_greet_cartridge, tmp_path, backend=make_done_backend())
     server.cmd_run({"task": {"goal": "greet world"}, "max_steps": 5})
     done = _done_frame(out)
     assert done["stop_reason"] == "done"
@@ -165,8 +146,8 @@ def test_done_sentinel_maps_to_done_and_surfaces_output(tmp_path: Path) -> None:
     assert "steps" in done and done["steps"] >= 2
 
 
-def test_max_steps_exhaustion_maps_to_max_steps(tmp_path: Path) -> None:
-    server, out = _load(tmp_path, backend=make_greet_only_backend())
+def test_max_steps_exhaustion_maps_to_max_steps(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
+    server, out = _load(rpc_greet_cartridge, tmp_path, backend=make_greet_only_backend())
     server.cmd_run({"task": {"goal": "greet"}, "max_steps": 3})
     done = _done_frame(out)
     assert done["stop_reason"] == "max_steps"
@@ -174,8 +155,8 @@ def test_max_steps_exhaustion_maps_to_max_steps(tmp_path: Path) -> None:
     assert done["steps"] == 3
 
 
-def test_budget_hook_maps_to_budget(tmp_path: Path) -> None:
-    server, out = _load(tmp_path, backend=make_greet_only_backend())
+def test_budget_hook_maps_to_budget(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
+    server, out = _load(rpc_greet_cartridge, tmp_path, backend=make_greet_only_backend())
     server.preset.hooks.append(_BudgetStopHook())
     server.cmd_run({"task": {"goal": "greet"}, "max_steps": 5})
     done = _done_frame(out)
@@ -183,17 +164,17 @@ def test_budget_hook_maps_to_budget(tmp_path: Path) -> None:
     assert done["steps"] >= 1
 
 
-def test_stagnation_hook_maps_to_stagnated(tmp_path: Path) -> None:
-    server, out = _load(tmp_path, backend=make_greet_only_backend())
+def test_stagnation_hook_maps_to_stagnated(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
+    server, out = _load(rpc_greet_cartridge, tmp_path, backend=make_greet_only_backend())
     server.preset.hooks.append(_StagnationStopHook())
     server.cmd_run({"task": {"goal": "greet"}, "max_steps": 5})
     done = _done_frame(out)
     assert done["stop_reason"] == "stagnated"
 
 
-def test_cancel_token_maps_to_cancelled(tmp_path: Path) -> None:
+def test_cancel_token_maps_to_cancelled(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
     token = CancelToken()
-    server, out = _load(tmp_path, backend=make_greet_only_backend())
+    server, out = _load(rpc_greet_cartridge, tmp_path, backend=make_greet_only_backend())
     server.preset.config.cancel_token = token
     server.preset.hooks.append(_CancelAfterFirstStep(token))
     server.cmd_run({"task": {"goal": "greet"}, "max_steps": 5})
@@ -201,8 +182,10 @@ def test_cancel_token_maps_to_cancelled(tmp_path: Path) -> None:
     assert done["stop_reason"] == "cancelled"
 
 
-def test_backend_error_maps_to_error_and_still_emits_done(tmp_path: Path) -> None:
-    server, out = _load(tmp_path, backend=make_boom_backend())
+def test_backend_error_maps_to_error_and_still_emits_done(
+    tmp_path: Path, rpc_greet_cartridge: Path
+) -> None:
+    server, out = _load(rpc_greet_cartridge, tmp_path, backend=make_boom_backend())
     server.cmd_run({"task": {"goal": "greet"}, "max_steps": 5})
     events = _events(out)
     # The error frame stays (diagnostics), AND a terminal done frame is emitted.
@@ -215,17 +198,19 @@ def test_backend_error_maps_to_error_and_still_emits_done(tmp_path: Path) -> Non
 # ── AC-1: stop_reason is always in the frozen enum ───────────────────
 
 
-def test_every_done_stop_reason_is_in_frozen_enum(tmp_path: Path) -> None:
-    server, out = _load(tmp_path, backend=make_done_backend())
+def test_every_done_stop_reason_is_in_frozen_enum(
+    tmp_path: Path, rpc_greet_cartridge: Path
+) -> None:
+    server, out = _load(rpc_greet_cartridge, tmp_path, backend=make_done_backend())
     server.cmd_run({"task": {"goal": "greet world"}, "max_steps": 5})
     done = _done_frame(out)
     assert done["stop_reason"] in STOP_REASONS
 
 
-def test_done_with_output_schema_surfaces_output(tmp_path: Path) -> None:
+def test_done_with_output_schema_surfaces_output(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
     # A done() gated by an output_schema: when the args validate, the loop
     # accepts the sentinel and the structured output reaches the wire.
-    server, out = _load(tmp_path, backend=make_done_backend())
+    server, out = _load(rpc_greet_cartridge, tmp_path, backend=make_done_backend())
     server.preset.config.output_schema = OutputSchema(
         fields={"summary": FieldSpec(name="summary", field_type="str", required=True)}
     )
@@ -271,8 +256,8 @@ def test_alternate_terminal_surfaces_the_same_accepted_output_as_python() -> Non
         assert set(terminal) == {"event", "stop_reason", "steps", "output"}
 
 
-def test_repeated_loaded_rpc_runs_use_fresh_state_and_preserve_wire(tmp_path):
-    server, output = _load(tmp_path, backend=make_done_backend())
+def test_repeated_loaded_rpc_runs_use_fresh_state_and_preserve_wire(tmp_path, rpc_greet_cartridge):
+    server, output = _load(rpc_greet_cartridge, tmp_path, backend=make_done_backend())
     original = server.preset
     try:
         server.cmd_run({"task": {"goal": "first"}})
@@ -289,8 +274,10 @@ def test_repeated_loaded_rpc_runs_use_fresh_state_and_preserve_wire(tmp_path):
 
 
 @pytest.mark.parametrize("wrong_type", [False, True])
-def test_failed_preset_rebuild_emits_terminal_and_allows_retry(tmp_path, monkeypatch, wrong_type):
-    server, output = _load(tmp_path, backend=make_done_backend())
+def test_failed_preset_rebuild_emits_terminal_and_allows_retry(
+    tmp_path, rpc_greet_cartridge, monkeypatch, wrong_type
+):
+    server, output = _load(rpc_greet_cartridge, tmp_path, backend=make_done_backend())
 
     def rebuild(*args, **kwargs):
         if wrong_type:

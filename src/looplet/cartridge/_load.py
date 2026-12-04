@@ -1853,8 +1853,12 @@ def _workspace_to_preset_inner(
     if argument_schemas:
         assert isinstance(registry, ValidatingToolRegistry)
         for tool_name, schema in argument_schemas.items():
-            if tool_name in registry._tools:
-                registry._schemas[tool_name] = schema
+            spec = registry.get(tool_name)
+            if spec is not None:
+                if schema == "parameters":
+                    registry.register_typed(spec)
+                else:
+                    registry.register_with_schema(spec, schema)
 
     # Hand the resource registry to the tool registry so any tool whose
     # ``ToolSpec.requires`` lists a resource name receives the live
@@ -1891,9 +1895,11 @@ def _workspace_to_preset_inner(
                     raise CartridgeSerializationError(msg)
                 logger.warning("%s; ignoring those entries", msg)
             for _tool_name, _hints in _render_overrides.items():
-                if _tool_name not in registry.tool_names or not isinstance(_hints, dict):
+                if not isinstance(_hints, dict):
                     continue
-                spec = registry._tools[_tool_name]  # noqa: SLF001
+                spec = registry.get(_tool_name)
+                if spec is None:
+                    continue
                 merged = dict(spec.render or {})
                 merged.update(_hints)
                 spec.render = merged

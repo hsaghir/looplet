@@ -24,7 +24,6 @@ import logging
 import threading
 import time
 from contextlib import contextmanager
-from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import wraps
 from pathlib import Path
@@ -768,8 +767,8 @@ def _prepare_sub_loop(
         exclude = state_mutating_tools or ["done"]
         sub_tools = clone_tools_excluding(tools, exclude)
         terminal_name = config.done_tool if config is not None else "done"
-        if terminal_name not in sub_tools._tools:
-            parent_terminal = getattr(tools, "_tools", {}).get(terminal_name)
+        if sub_tools.get(terminal_name) is None:
+            parent_terminal = tools.get(terminal_name) if hasattr(tools, "get") else None
             raw_origin = getattr(parent_terminal, "origin", None)
             terminal_origin = (
                 raw_origin if isinstance(raw_origin, str) and raw_origin.strip() else "builtin"
@@ -1239,20 +1238,10 @@ class _ChildBudgetStopHook:
 
 def _restrict_tools(registry: Any, allowed: frozenset[str]) -> Any:
     from looplet.tools import BaseToolRegistry  # noqa: PLC0415
-    from looplet.validation import ValidatingToolRegistry  # noqa: PLC0415
 
     if not isinstance(registry, BaseToolRegistry):
         raise TypeError("child tool attenuation requires a BaseToolRegistry")
-    is_validating = isinstance(registry, ValidatingToolRegistry)
-    restricted: BaseToolRegistry = ValidatingToolRegistry() if is_validating else BaseToolRegistry()
-    restricted.set_resources(registry._resources)
-    for name, spec in registry._tools.items():
-        if name in allowed:
-            restricted.register(replace(spec))
-            if is_validating and name in registry._schemas:
-                assert isinstance(restricted, ValidatingToolRegistry)
-                restricted._schemas[name] = registry._schemas[name]
-    return restricted
+    return registry.clone(include=allowed)
 
 
 class _ParentHookForwarder:
@@ -1369,10 +1358,7 @@ def clone_tools_excluding(parent_tools: Any, exclude: list[str]) -> Any:
     ``"finalize"`` would otherwise ship the state-mutating tool into
     the sub-agent without any signal.
     """
-    from looplet.tools import BaseToolRegistry
-    from looplet.validation import ValidatingToolRegistry
-
-    parent_names = set(parent_tools._tools.keys())
+    parent_names = set(parent_tools.tool_names)
     missing = [name for name in exclude if name not in parent_names]
     if missing:
         logger.warning(
@@ -1382,20 +1368,4 @@ def clone_tools_excluding(parent_tools: Any, exclude: list[str]) -> Any:
             sorted(parent_names),
         )
 
-    is_validating = isinstance(parent_tools, ValidatingToolRegistry)
-    sub: BaseToolRegistry = ValidatingToolRegistry() if is_validating else BaseToolRegistry()
-    if hasattr(parent_tools, "_resources"):
-        sub.set_resources(parent_tools._resources)
-    for name, spec in parent_tools._tools.items():
-        if name in exclude:
-            continue
-        cloned = copy(spec)
-        cloned.requires = list(getattr(spec, "requires", ()))
-        cloned.tags = list(getattr(spec, "tags", ()))
-        cloned.render = dict(getattr(spec, "render", {}))
-        cloned.capabilities = list(getattr(spec, "capabilities", ()))
-        sub.register(cloned)
-        if is_validating and name in parent_tools._schemas:
-            assert isinstance(sub, ValidatingToolRegistry)
-            sub._schemas[name] = parent_tools._schemas[name]
-    return sub
+    return parent_tools.clone(exclude=exclude)

@@ -12,11 +12,12 @@ Provides:
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, runtime_checkable
 
 from looplet.tools import BaseToolRegistry, ToolSpec, _summarize_args_dict
 from looplet.types import ErrorKind, ToolCall, ToolContext, ToolError, ToolResult
@@ -243,9 +244,40 @@ class ValidatingToolRegistry(BaseToolRegistry):
     Tools registered normally (via _register()) bypass validation.
     """
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, *, retain_results: bool = True) -> None:
+        super().__init__(retain_results=retain_results)
         self._schemas: dict[str, OutputSchema | Literal["parameters"]] = {}
+
+    @property
+    def schemas(self) -> dict[str, OutputSchema | Literal["parameters"]]:
+        """Snapshot of registered argument validation schemas."""
+        return dict(self._schemas)
+
+    def _new_empty_clone(self) -> ValidatingToolRegistry:
+        return ValidatingToolRegistry(retain_results=self._retain_results)
+
+    def clone(
+        self,
+        *,
+        include: Collection[str] | None = None,
+        exclude: Collection[str] = (),
+        resources: Mapping[str, Any] | None = None,
+        deep_copy_parameters: bool = False,
+    ) -> ValidatingToolRegistry:
+        cloned = cast(
+            ValidatingToolRegistry,
+            super().clone(
+                include=include,
+                exclude=exclude,
+                resources=resources,
+                deep_copy_parameters=deep_copy_parameters,
+            ),
+        )
+        for name, spec in cloned.tool_specs.items():
+            if name in self._schemas:
+                schema = self._schemas[name]
+                cloned._schemas[name] = copy.deepcopy(schema) if deep_copy_parameters else schema
+        return cloned
 
     def register_with_schema(self, spec: Any, schema: OutputSchema) -> None:
         """Register a ToolSpec with an accompanying validation schema."""

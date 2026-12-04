@@ -623,3 +623,57 @@ def test_validating_batch_error_uses_kv_formatting() -> None:
         validator = SimpleDoneValidator(required_fields=[])
         assert hasattr(validator, "validate_done")
         assert callable(validator.validate_done)
+
+
+def test_validating_registry_clone_preserves_schemas_and_isolates_parameters() -> None:
+    from looplet.tools import ToolSpec
+
+    reg = ValidatingToolRegistry(retain_results=False)
+    reg.set_resources({"db": "live"})
+    reg.register_typed(
+        ToolSpec(
+            name="search",
+            description="search",
+            parameters={
+                "type": "object",
+                "properties": {"q": {"type": "string"}},
+                "required": ["q"],
+            },
+            execute=lambda *, q: {"q": q},
+        )
+    )
+    reg.register_with_schema(
+        ToolSpec(
+            name="count",
+            description="count",
+            parameters={"n": "int"},
+            execute=lambda *, n: {"n": n},
+        ),
+        OutputSchema(fields={"n": FieldSpec(name="n", field_type="int", required=True)}),
+    )
+    reg.register(
+        ToolSpec(
+            name="drop",
+            description="drop",
+            parameters={},
+            execute=lambda: {"ok": True},
+        )
+    )
+
+    cloned = reg.clone(exclude=["drop"], deep_copy_parameters=True)
+    assert isinstance(cloned, ValidatingToolRegistry)
+    assert cloned.tool_names == ["search", "count"]
+    assert cloned.resources == {"db": "live"}
+    assert cloned.schemas["search"] == "parameters"
+    assert isinstance(cloned.schemas["count"], OutputSchema)
+    assert cloned._retain_results is False
+
+    # Mutating cloned spec parameters and schema must not leak back to parent
+    cloned.tool_specs["search"].parameters["properties"]["q"]["type"] = "integer"
+    assert reg.tool_specs["search"].parameters["properties"]["q"]["type"] == "string"
+    cloned_schema = cloned.schemas["count"]
+    assert isinstance(cloned_schema, OutputSchema)
+    cloned_schema.fields["n"].required = False
+    parent_schema = reg.schemas["count"]
+    assert isinstance(parent_schema, OutputSchema)
+    assert parent_schema.fields["n"].required is True

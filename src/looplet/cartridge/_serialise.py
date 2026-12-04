@@ -329,7 +329,7 @@ def _write_preset_to_cartridge(
     _builtin_names = set(builtin_tool_names)
     from looplet.validation import ValidatingToolRegistry, _schema_to_payload
 
-    schemas = preset.tools._schemas if isinstance(preset.tools, ValidatingToolRegistry) else {}
+    schemas = preset.tools.schemas if isinstance(preset.tools, ValidatingToolRegistry) else {}
     for spec in _iter_tool_specs(preset.tools):
         argument_validation = None
         if spec.name in schemas:
@@ -1016,6 +1016,8 @@ def _write_resources_for_refs(
 
 
 def _iter_tool_specs(tools: "BaseToolRegistry") -> Iterable[Any]:
+    if hasattr(tools, "tool_specs"):
+        return list(tools.tool_specs.values())
     if hasattr(tools, "_tools"):
         return list(tools._tools.values())  # type: ignore[attr-defined]
     if hasattr(tools, "_specs"):

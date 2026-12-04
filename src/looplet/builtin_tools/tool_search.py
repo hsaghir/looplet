@@ -39,7 +39,7 @@ def search_registered_tools(
     for idx, name in enumerate(registry.tool_names):
         if name in exclude:
             continue
-        spec = registry._tools.get(name)
+        spec = registry.get(name)
         if spec is None:
             continue
         name_lower = spec.name.lower()
@@ -99,7 +99,7 @@ class DeferredToolViewHook:
         resources = tools.resources
         resources["deferred_tool_view"] = self
         tools.set_resources(resources)
-        if "search_tools" not in tools._tools:
+        if tools.get("search_tools") is None:
             tools.register(SPEC)
 
     @property

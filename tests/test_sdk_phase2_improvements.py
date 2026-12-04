@@ -1251,16 +1251,30 @@ def test_run_subprocess_tool_timeout_cancellation_and_spill(tmp_path: Path) -> N
     assert res_timeout["returncode"] == -1
 
     # 2. CancelToken terminates in-flight process group and raises ToolCancelledError
-    token = CancelToken()
+    import socket
 
-    def _cancel_soon() -> None:
-        time.sleep(0.08)
+    token = CancelToken()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(5.0)
+    port = srv.getsockname()[1]
+
+    def _cancel_once_started() -> None:
+        conn, _ = srv.accept()
+        conn.close()
+        srv.close()
         token.cancel()
 
-    threading.Thread(target=_cancel_soon, daemon=True).start()
+    threading.Thread(target=_cancel_once_started, daemon=True).start()
+    child_code = (
+        f"import socket, time; "
+        f"s = socket.create_connection(('127.0.0.1', {port}), timeout=5); "
+        f"s.close(); time.sleep(10)"
+    )
     with pytest.raises(ToolCancelledError):
         run_subprocess_tool(
-            [sys.executable, "-c", "import time; time.sleep(10)"],
+            [sys.executable, "-c", child_code],
             timeout_s=10.0,
             cancel_token=token,
         )

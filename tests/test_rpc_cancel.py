@@ -34,6 +34,7 @@ import pytest
 
 from looplet.rpc import RPCServer
 from looplet.types import CancelToken
+from tests._rpc_helpers import parse_rpc_events as _events
 
 # ── scripted backend that pauses mid-run ─────────────────────────────
 
@@ -78,11 +79,6 @@ def _make_pipe_stream() -> tuple[Any, Any]:
     read_stream = os.fdopen(r_fd, "r", encoding="utf-8")
     write_stream = os.fdopen(w_fd, "w", encoding="utf-8")
     return read_stream, write_stream
-
-
-def _events(out: io.StringIO) -> list[dict]:
-    out.seek(0)
-    return [json.loads(line) for line in out.read().splitlines() if line.strip()]
 
 
 # ── AC-1/AC-2: wire cancel trips the token and ends with cancelled ───

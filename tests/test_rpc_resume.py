@@ -30,6 +30,7 @@ from typing import Any
 from looplet.checkpoint import FileCheckpointStore
 from looplet.rpc import RPCServer
 from looplet.testing import MockLLMBackend
+from tests._rpc_helpers import parse_rpc_events as _events
 
 # ── module-level backend factories (resolvable by dotted path) ───────
 
@@ -61,11 +62,6 @@ def _server(ws: Path, tmp_path: Path, *, backend: Any) -> tuple[RPCServer, io.St
     server.cmd_load_workspace({"path": str(ws), "runtime": {"workspace": str(tmp_path)}})
     server.backend = backend
     return server, out
-
-
-def _events(out: io.StringIO) -> list[dict]:
-    out.seek(0)
-    return [json.loads(line) for line in out.read().splitlines() if line.strip()]
 
 
 def _frames(out: io.StringIO, event: str) -> list[dict]:

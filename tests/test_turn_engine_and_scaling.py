@@ -1273,15 +1273,24 @@ def test_hot_window_spill_rollback_preserves_in_memory_records_and_mutations(
 def test_lep_close_unblocks_waiting_rpc_and_shared_backend_first_use_thread_race(
     tmp_path: Path,
 ) -> None:
+    import socket
+
     # 1. Hung LEP server after initialize: close() from another thread must return promptly!
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(5.0)
+    port = srv.getsockname()[1]
+
     hung_lep = tmp_path / "hung_lep.py"
     hung_lep.write_text(
-        "import json, sys, time\n"
+        "import json, socket, sys, time\n"
         "line = sys.stdin.readline()\n"
         "m = json.loads(line)\n"
         "sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {}}}) + '\\n')\n"
         "sys.stdout.flush()\n"
         "for _ in sys.stdin:\n"
+        f"    socket.create_connection(('127.0.0.1', {port}), timeout=5).close()\n"
         "    time.sleep(30)\n",
         encoding="utf-8",
     )
@@ -1290,18 +1299,17 @@ def test_lep_close_unblocks_waiting_rpc_and_shared_backend_first_use_thread_race
     )
     lep.pre_loop(DefaultState(), None, None)
 
-    entered = threading.Event()
     worker_done = threading.Event()
 
     def blocked_caller() -> None:
-        entered.set()
         _ = lep.check_permission(ToolCall(tool="echo", args={}), DefaultState())
         worker_done.set()
 
     t = threading.Thread(target=blocked_caller, daemon=True)
     t.start()
-    assert entered.wait(timeout=2.0)
-    time.sleep(0.05)
+    conn, _ = srv.accept()
+    conn.close()
+    srv.close()
     t0 = time.perf_counter()
     lep.close()
     elapsed = time.perf_counter() - t0

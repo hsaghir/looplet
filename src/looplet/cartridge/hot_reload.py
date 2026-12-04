@@ -692,9 +692,7 @@ class ReloadHook:
         merged_resources = self._reconcile_resources(tools, candidate)
 
         argument_schemas = (
-            dict(candidate.tools._schemas)
-            if isinstance(candidate.tools, ValidatingToolRegistry)
-            else {}
+            candidate.tools.schemas if isinstance(candidate.tools, ValidatingToolRegistry) else {}
         )
 
         if self.protect_initial_tools:
@@ -722,10 +720,8 @@ class ReloadHook:
             if self.tool_transform is not None:
                 base_specs = [self.tool_transform(spec) for spec in base_specs]
                 overlay_specs = [self.tool_transform(spec) for spec in overlay_specs]
-            before_specs = dict(tools._tools)
-            before_schemas = (
-                dict(tools._schemas) if isinstance(tools, ValidatingToolRegistry) else None
-            )
+            before_specs = tools.tool_specs
+            before_schemas = tools.schemas if isinstance(tools, ValidatingToolRegistry) else None
             sync_kwargs: dict[str, Any] = {
                 "protected": self._explicit_protected_tools,
                 "allow_override_origins": ("cartridge", "overlay"),
@@ -736,13 +732,22 @@ class ReloadHook:
                 tools.sync_origin("cartridge", base_specs, **sync_kwargs)
                 tools.sync_origin("overlay", overlay_specs, **sync_kwargs)
             except BaseException:
-                tools._tools.clear()
-                tools._tools.update(before_specs)
-                if before_schemas is not None and isinstance(tools, ValidatingToolRegistry):
-                    tools._schemas.clear()
-                    tools._schemas.update(before_schemas)
+                tools.clear()
+                for name, spec in before_specs.items():
+                    if (
+                        before_schemas is not None
+                        and isinstance(tools, ValidatingToolRegistry)
+                        and name in before_schemas
+                    ):
+                        schema = before_schemas[name]
+                        if schema == "parameters":
+                            tools.register_typed(spec)
+                        else:
+                            tools.register_with_schema(spec, schema)
+                    else:
+                        tools.replace(spec)
                 raise
-            after_names = set(tools._tools)
+            after_names = set(tools.tool_names)
             before_names = set(before_specs)
             seen_synced: set[str] = set()
             ordered_synced: list[str] = []

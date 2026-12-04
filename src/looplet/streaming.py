@@ -648,7 +648,7 @@ class StreamingToolExecutor:
         with self._lock:
             effective_ctx = ctx if ctx is not None else self._default_ctx
             effective_ctx = _bind_sibling_token(effective_ctx, self._sibling_token)
-            spec = self._tools._tools.get(call.tool)
+            spec = self._tools.get(call.tool)
             is_safe = spec.is_concurrent_safe(call.args) if spec is not None else False
             item = _TrackedToolItem(
                 index=len(self._items),
@@ -805,7 +805,7 @@ class AsyncStreamingToolExecutor:
         """Submit a tool call to the async streaming execution queue."""
         effective_ctx = ctx if ctx is not None else self._default_ctx
         effective_ctx = _bind_sibling_token(effective_ctx, self._sibling_token)
-        spec = self._tools._tools.get(call.tool)
+        spec = self._tools.get(call.tool)
         is_safe = spec.is_concurrent_safe(call.args) if spec is not None else False
         item = _TrackedToolItem(
             index=len(self._items),

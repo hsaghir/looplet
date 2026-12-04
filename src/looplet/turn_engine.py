@@ -1643,7 +1643,7 @@ def _run_primary_llm_turn_gen(
         ):
             stream_halted = True
             return
-        spec = tools._tools.get(name)
+        spec = tools.get(name)
         if spec is None or not spec.is_concurrent_safe(raw_input):
             stream_halted = True
             return
@@ -1792,7 +1792,7 @@ def _dispatch_regular_calls_gen(
         tc_offset_idx: int, settled_call: Any, settled_res: Any
     ) -> None:
         c_step = step_num + tc_offset_idx
-        t_spec = tools._tools.get(settled_call.tool)
+        t_spec = tools.get(settled_call.tool)
         if not (t_spec and t_spec.free):
             state.queries_used += 1
         d_mode = (
@@ -1925,7 +1925,7 @@ def _dispatch_regular_calls_gen(
         broke_serial = False
         for tc_idx, tool_call, tool_result, was_intercepted in dispatched_triples:
             cur_step = step_num + tc_idx
-            tool_spec = tools._tools.get(tool_call.tool)
+            tool_spec = tools.get(tool_call.tool)
             if not (tool_spec and tool_spec.free) and not was_intercepted:
                 state.queries_used += 1
 

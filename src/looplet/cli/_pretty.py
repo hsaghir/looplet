@@ -33,6 +33,7 @@ it lives in the CLI layer so the loop engine stays uncluttered.
 
 from __future__ import annotations
 
+import os as _os
 import shutil
 import sys
 import time
@@ -40,19 +41,13 @@ from typing import Any
 
 # ── ANSI ─────────────────────────────────────────────────────────────
 
-
-def _supports_color() -> bool:
-    """True when stdout is a TTY and the terminal isn't ``dumb``."""
-    import os as _os
-
-    return sys.stdout.isatty() and _os.environ.get("TERM", "") != "dumb"
-
-
-_COLOR = _supports_color()
+_COLOR = _os.environ.get("TERM", "") != "dumb"
 
 
 def _ansi(code: str, s: str) -> str:
-    return f"\033[{code}m{s}\033[0m" if _COLOR else s
+    if _COLOR and sys.stdout.isatty() and _os.environ.get("TERM", "") != "dumb":
+        return f"\033[{code}m{s}\033[0m"
+    return s
 
 
 def _bold(s: str) -> str:

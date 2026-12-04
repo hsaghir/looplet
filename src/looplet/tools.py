@@ -7,6 +7,7 @@ BaseToolRegistry and register their own tools.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import inspect
 import json
@@ -1239,6 +1240,37 @@ class BaseToolRegistry:
     def tool_specs(self) -> dict[str, ToolSpec]:
         """Snapshot of registered tool specifications for contract validation."""
         return dict(self._tools)
+
+    def _new_empty_clone(self) -> BaseToolRegistry:
+        return BaseToolRegistry(retain_results=self._retain_results)
+
+    def clone(
+        self,
+        *,
+        include: Collection[str] | None = None,
+        exclude: Collection[str] = (),
+        resources: Mapping[str, Any] | None = None,
+        deep_copy_parameters: bool = False,
+    ) -> BaseToolRegistry:
+        """Return an independent registry copy with optional filtering and resources."""
+        excluded = set(exclude)
+        included = set(include) if include is not None else None
+        cloned_reg = self._new_empty_clone()
+        cloned_reg.set_resources(
+            dict(resources) if resources is not None else dict(self._resources)
+        )
+        for name, spec in self._tools.items():
+            if name in excluded or (included is not None and name not in included):
+                continue
+            spec_copy = copy.copy(spec)
+            spec_copy.requires = list(getattr(spec, "requires", ()))
+            spec_copy.tags = list(getattr(spec, "tags", ()))
+            spec_copy.render = dict(getattr(spec, "render", {}))
+            spec_copy.capabilities = list(getattr(spec, "capabilities", ()))
+            if deep_copy_parameters:
+                spec_copy.parameters = copy.deepcopy(spec.parameters)
+            cloned_reg.replace(spec_copy)
+        return cloned_reg
 
     def tool_catalog_text(self) -> str:
         """Format all registered tools for LLM prompt inclusion."""

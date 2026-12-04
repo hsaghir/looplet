@@ -311,7 +311,6 @@ class AgentPreset:
         from looplet.stagnation import StagnationHook
         from looplet.telemetry import Tracer, TracingHook
         from looplet.tools import StopOnUnknownEffectHook
-        from looplet.validation import ValidatingToolRegistry
 
         with self._lifecycle_lock:
             if self._closed:
@@ -344,17 +343,7 @@ class AgentPreset:
         if resources:
             shared_res.update(resources)
 
-        if isinstance(self.tools, ValidatingToolRegistry):
-            forked_tools: BaseToolRegistry = ValidatingToolRegistry()
-            forked_tools._retain_results = self.tools._retain_results
-            forked_tools._schemas = _copy.deepcopy(self.tools._schemas)
-        else:
-            forked_tools = BaseToolRegistry(retain_results=self.tools._retain_results)
-        forked_tools._tools = {
-            name: _dc_replace(spec, parameters=_copy.deepcopy(spec.parameters))
-            for name, spec in self.tools._tools.items()
-        }
-        forked_tools._resources = dict(shared_res)
+        forked_tools = self.tools.clone(resources=shared_res, deep_copy_parameters=True)
 
         def _clone_hook(h: Any) -> Any:
             from typing import Literal as _Lit

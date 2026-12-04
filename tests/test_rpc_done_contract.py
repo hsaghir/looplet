@@ -35,6 +35,7 @@ from looplet.rpc import STOP_REASONS, RPCServer, StopReason, map_stop_reason
 from looplet.testing import MockLLMBackend
 from looplet.types import CancelToken, DefaultState, Step, ToolCall, ToolResult
 from looplet.validation import FieldSpec, OutputSchema
+from tests._rpc_helpers import parse_rpc_events as _events
 
 # ── module-level backend factories (resolvable by dotted path) ───────
 
@@ -117,11 +118,6 @@ def _load(ws: Path, tmp_path: Path, *, backend: Any) -> tuple[RPCServer, io.Stri
     server.cmd_load_workspace({"path": str(ws), "runtime": {"workspace": str(tmp_path)}})
     server.backend = backend
     return server, out
-
-
-def _events(out: io.StringIO) -> list[dict]:
-    out.seek(0)
-    return [json.loads(line) for line in out.read().splitlines() if line.strip()]
 
 
 def _done_frame(out: io.StringIO) -> dict:

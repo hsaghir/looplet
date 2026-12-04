@@ -440,7 +440,6 @@ async def test_free_tool_preserves_completion_budget(
     is_async, native, mode, accept_completion, monkeypatch
 ) -> None:
     import json
-    from unittest.mock import AsyncMock, Mock
 
     from looplet import RunResult, async_composable_loop
     from looplet.testing import AsyncMockLLMBackend
@@ -466,8 +465,23 @@ async def test_free_tool_preserves_completion_budget(
     )
     backend = (AsyncMockLLMBackend if is_async else MockLLMBackend)(responses=responses)
     method = "generate_with_tools" if native else "generate"
-    generate = (AsyncMock if is_async else Mock)(wraps=getattr(backend, method))
-    monkeypatch.setattr(backend, method, generate)
+    orig_generate = getattr(backend, method)
+    prompts: list[str] = []
+
+    if is_async:
+
+        async def _spy_async(*args: object, **kwargs: object) -> object:
+            prompts.append(str(args[0] if args else kwargs["prompt"]))
+            return await orig_generate(*args, **kwargs)
+
+        monkeypatch.setattr(backend, method, _spy_async)
+    else:
+
+        def _spy_sync(*args: object, **kwargs: object) -> object:
+            prompts.append(str(args[0] if args else kwargs["prompt"]))
+            return orig_generate(*args, **kwargs)
+
+        monkeypatch.setattr(backend, method, _spy_sync)
     state = DefaultState(max_steps=1)
     config = LoopConfig(max_steps=1, use_native_tools=native)
     remaining = []
@@ -485,9 +499,6 @@ async def test_free_tool_preserves_completion_budget(
     assert state.step_count == (4 if is_free else 1)
     assert state.queries_used == int(mode == "paid")
     assert state.steps[0].metadata.get("budget_free", False) is is_free
-    prompts = [
-        call.args[0] if call.args else call.kwargs["prompt"] for call in generate.call_args_list
-    ]
     assert len(prompts) == state.step_count
     for step_number, prompt in enumerate(prompts, start=1):
         assert f"STEP {step_number} - charged-step budget: 1/1 remaining" in prompt

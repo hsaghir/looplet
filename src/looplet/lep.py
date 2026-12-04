@@ -230,14 +230,18 @@ class LEPHookAdapter:
             # callers apply ``on_failure`` instead of crashing the host.
             raise LEPProtocolError(f"LEP transport failed: {exc}") from exc
         if not line:
+            self._abort_process(proc)
             raise LEPProtocolError("LEP server closed the stream unexpectedly")
         try:
             parsed = json.loads(line)
         except json.JSONDecodeError as exc:  # pragma: no cover - defensive
+            self._abort_process(proc)
             raise LEPProtocolError(f"LEP server emitted non-JSON: {line!r}") from exc
         if not isinstance(parsed, dict):
+            self._abort_process(proc)
             raise LEPProtocolError("LEP server response must be a JSON object")
         if parsed.get("id") != req["id"]:
+            self._abort_process(proc)
             raise LEPProtocolError(
                 f"LEP server response id mismatch: expected {req['id']}, got {parsed.get('id')}"
             )
@@ -654,6 +658,7 @@ class LEPServerBase:
     def serve(self, stdin: Any = None, stdout: Any = None) -> int:
         stdin = stdin or sys.stdin
         out = stdout or sys.stdout
+        initialized = False
         for line in stdin:
             line = line.strip()
             if not line:
@@ -668,8 +673,15 @@ class LEPServerBase:
             rid = req.get("id")
             params = req.get("params") or {}
             if method == "loop/initialize":
+                initialized = True
                 result: dict[str, Any] = self.initialize(params)
             elif method == "loop/event":
+                if not initialized:
+                    out.write(
+                        json.dumps({"id": rid, "error": {"message": "not initialized"}}) + "\n"
+                    )
+                    out.flush()
+                    continue
                 result = {
                     "effect": self._effect_dict(
                         self.decide(params.get("slot", ""), params.get("payload") or {})

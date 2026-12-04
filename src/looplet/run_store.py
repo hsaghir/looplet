@@ -46,6 +46,9 @@ def _clone_checkpoint(checkpoint: Checkpoint) -> Checkpoint:
     )
 
 
+_TERMINAL_STATUSES = frozenset({"completed", "stopped", "failed", "cancelled"})
+
+
 def _clone_record(record: RunRecord, *, events: tuple[RunEvent, ...] | None = None) -> RunRecord:
     return replace(
         record,
@@ -191,6 +194,8 @@ class MemoryRunStore:
     def save_checkpoint(self, run_id: str, checkpoint: Checkpoint) -> str:
         with self._lock:
             record = self._require(run_id)
+            if record.status in _TERMINAL_STATUSES:
+                raise RuntimeError(f"cannot save checkpoint for terminal run {run_id!r}")
             if checkpoint.run_id is None:
                 checkpoint = replace(checkpoint, run_envelope={"run_id": run_id})
             else:
@@ -217,8 +222,14 @@ class MemoryRunStore:
         *,
         artifacts: Sequence[ArtifactRef] = (),
     ) -> RunRecord:
+        if result.status.value not in _TERMINAL_STATUSES:
+            raise ValueError(
+                f"complete() requires a terminal RunStatus, got {result.status.value!r}"
+            )
         with self._lock:
             record = self._require(run_id)
+            if record.status in _TERMINAL_STATUSES:
+                raise RuntimeError(f"run {run_id!r} is already terminal ({record.status!r})")
             updated = RunRecord(
                 run_id=record.run_id,
                 envelope=record.envelope,
@@ -359,6 +370,8 @@ class FileRunStore:
             if root is None:
                 raise KeyError(f"unknown run: {run_id}")
             record = self._require_unlocked(run_id)
+            if record.status in _TERMINAL_STATUSES:
+                raise RuntimeError(f"cannot save checkpoint for terminal run {run_id!r}")
             if checkpoint.run_id is None:
                 checkpoint = replace(checkpoint, run_envelope={"run_id": run_id})
             else:
@@ -391,10 +404,16 @@ class FileRunStore:
         *,
         artifacts: Sequence[ArtifactRef] = (),
     ) -> RunRecord:
+        if result.status.value not in _TERMINAL_STATUSES:
+            raise ValueError(
+                f"complete() requires a terminal RunStatus, got {result.status.value!r}"
+            )
         with self._locked_run(run_id) as root:
             if root is None:
                 raise KeyError(f"unknown run: {run_id}")
             record = self._require_unlocked(run_id)
+            if record.status in _TERMINAL_STATUSES:
+                raise RuntimeError(f"run {run_id!r} is already terminal ({record.status!r})")
             events_path = self._file(run_id, "events.jsonl")
             if events_path.is_file():
                 with events_path.open("r+", encoding="utf-8") as handle:

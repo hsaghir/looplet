@@ -1090,6 +1090,8 @@ def _set_run_lifecycle(
         loop_ctx.phase = phase
     if termination_reason is not None:
         loop_ctx.termination_reason = termination_reason
+    elif loop_ctx.phase is RunPhase.STARTING:
+        loop_ctx.termination_reason = None
 
     state = loop_ctx.state
     if loop_ctx.phase is RunPhase.STARTING:
@@ -1121,6 +1123,8 @@ def _set_run_lifecycle(
         )
         if loop_ctx.termination_reason is not None:
             metadata["termination_reason"] = loop_ctx.termination_reason
+        elif loop_ctx.phase is RunPhase.STARTING:
+            metadata.pop("termination_reason", None)
 
 
 def _count_usage_calls(result: LLMResult) -> int:

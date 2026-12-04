@@ -387,6 +387,7 @@ class RPCServer:
     # one consumer is ever active at a time (the run executes synchronously on
     # the dispatcher thread), so there is no read race on stdin.
     _inbox: "queue.Queue[Any] | None" = field(default=None, init=False, repr=False)
+    _inbox_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _reader_thread: "threading.Thread | None" = field(default=None, init=False, repr=False)
     _active_cancel_token: Any = field(default=None, init=False, repr=False)
     _deferred: list[str] = field(default_factory=list, init=False, repr=False)
@@ -593,6 +594,7 @@ class RPCServer:
             config = replace(config, **changes)
 
         state = self.preset.state
+        original_state_max_steps = state.max_steps if isinstance(state, DefaultState) else None
         if isinstance(state, DefaultState):
             state.max_steps = max_steps
         # Start the stdin reader (idempotent) and a per-run watcher that trips
@@ -676,6 +678,8 @@ class RPCServer:
                 errored = True
             finally:
                 self.preset.config = original_config
+                if isinstance(state, DefaultState) and original_state_max_steps is not None:
+                    state.max_steps = original_state_max_steps
                 # Wind the watcher down even if driver close fails.
                 stop_watcher.set()
                 watcher.join(timeout=2.0)
@@ -750,9 +754,11 @@ class RPCServer:
         assert inbox is not None  # set by _ensure_reader before the thread starts
         try:
             for line in self._iter_lines():
-                inbox.put(line)
+                with self._inbox_lock:
+                    inbox.put(line)
         finally:
-            inbox.put(_EOF)
+            with self._inbox_lock:
+                inbox.put(_EOF)
 
     def _cancel_watcher(self, token: Any, stop_event: threading.Event) -> None:
         """Consume :attr:`_inbox` during a run, tripping ``token`` on a
@@ -795,17 +801,18 @@ class RPCServer:
         if not self._deferred or self._inbox is None:
             self._deferred = []
             return
-        remaining: list[Any] = []
-        while True:
-            try:
-                remaining.append(self._inbox.get_nowait())
-            except queue.Empty:
-                break
-        for item in self._deferred:
-            self._inbox.put(item)
-        for item in remaining:
-            self._inbox.put(item)
-        self._deferred = []
+        with self._inbox_lock:
+            remaining: list[Any] = []
+            while True:
+                try:
+                    remaining.append(self._inbox.get_nowait())
+                except queue.Empty:
+                    break
+            for item in self._deferred:
+                self._inbox.put(item)
+            for item in remaining:
+                self._inbox.put(item)
+            self._deferred = []
 
     # ── dispatch loop ────────────────────────────────────────────
 

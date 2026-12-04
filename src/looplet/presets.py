@@ -62,16 +62,26 @@ __all__ = [
 
 
 class _PresetRunIterator:
-    """Release a preset claim when closed before first iteration."""
+    """Release a preset claim when closed before execution begins."""
 
-    def __init__(self, iterator: Any, release: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        iterator: Any,
+        release: Callable[[], None],
+        has_executed: Callable[[], bool] | None = None,
+    ) -> None:
         self._iterator = iterator
         self._release = release
+        self._has_executed = has_executed
         self._started = False
         self._released = False
 
     def _finish(self) -> None:
-        if not self._started and not self._released:
+        if (
+            not self._started
+            and not self._released
+            and (self._has_executed is None or not self._has_executed())
+        ):
             self._released = True
             self._release()
 
@@ -83,6 +93,9 @@ class _PresetRunIterator:
             item = next(self._iterator)
             self._started = True
             return item
+        except StopIteration:
+            self._started = True
+            raise
         except BaseException:
             self._finish()
             raise
@@ -102,14 +115,24 @@ class _PresetRunIterator:
 class _PresetAsyncIterator:
     """Async equivalent of :class:`_PresetRunIterator`."""
 
-    def __init__(self, iterator: Any, release: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        iterator: Any,
+        release: Callable[[], None],
+        has_executed: Callable[[], bool] | None = None,
+    ) -> None:
         self._iterator = iterator
         self._release = release
+        self._has_executed = has_executed
         self._started = False
         self._released = False
 
     def _finish(self) -> None:
-        if not self._started and not self._released:
+        if (
+            not self._started
+            and not self._released
+            and (self._has_executed is None or not self._has_executed())
+        ):
             self._released = True
             self._release()
 
@@ -121,6 +144,9 @@ class _PresetAsyncIterator:
             item = await self._iterator.__anext__()
             self._started = True
             return item
+        except StopAsyncIteration:
+            self._started = True
+            raise
         except BaseException:
             self._finish()
             raise
@@ -321,88 +347,88 @@ class AgentPreset:
                     "load a separate preset per gateway server."
                 )
 
-        effective_steps = max_steps if max_steps is not None else self.config.max_steps
-        forked_config = _dc_replace(
-            self.config,
-            max_steps=effective_steps,
-            run_envelope=None,
-            initial_checkpoint=None,
-            disabled_defaults=list(self.config.disabled_defaults),
-            done_tools=list(self.config.done_tools),
-            done_tool_schemas=_copy.deepcopy(self.config.done_tool_schemas),
-            memory_sources=list(self.config.memory_sources),
-            scoped_context_sources=list(self.config.scoped_context_sources),
-            tool_metadata=dict(self.config.tool_metadata),
-            generate_kwargs=dict(self.config.generate_kwargs),
-        )
-        shared_res = {
-            k: v
-            for k, v in {**self.tools.resources, **self.resources}.items()
-            if not isinstance(v, _AutomaticResultStore)
-        }
-        if resources:
-            shared_res.update(resources)
+            effective_steps = max_steps if max_steps is not None else self.config.max_steps
+            forked_config = _dc_replace(
+                self.config,
+                max_steps=effective_steps,
+                run_envelope=None,
+                initial_checkpoint=None,
+                disabled_defaults=list(self.config.disabled_defaults),
+                done_tools=list(self.config.done_tools),
+                done_tool_schemas=_copy.deepcopy(self.config.done_tool_schemas),
+                memory_sources=list(self.config.memory_sources),
+                scoped_context_sources=list(self.config.scoped_context_sources),
+                tool_metadata=dict(self.config.tool_metadata),
+                generate_kwargs=dict(self.config.generate_kwargs),
+            )
+            shared_res = {
+                k: v
+                for k, v in {**self.tools.resources, **self.resources}.items()
+                if not isinstance(v, _AutomaticResultStore)
+            }
+            if resources:
+                shared_res.update(resources)
 
-        forked_tools = self.tools.clone(resources=shared_res, deep_copy_parameters=True)
+            forked_tools = self.tools.clone(resources=shared_res, deep_copy_parameters=True)
 
-        def _clone_hook(h: Any) -> Any:
-            from typing import Literal as _Lit
+            def _clone_hook(h: Any) -> Any:
+                from typing import Literal as _Lit
 
-            if isinstance(h, ThresholdCompactHook):
-                tier = cast(_Lit["warning", "error"], h.fire_tier)
-                return ThresholdCompactHook(h.budget, fire_tier=tier)
-            if isinstance(h, StagnationHook):
-                return StagnationHook(
-                    threshold=h._threshold,
-                    fingerprint=h._fingerprint_fn,
-                    nudge=h._nudge,
-                    progress=h._progress_fn,
-                    reset_after_nudge=h._reset_after_nudge,
-                    ignore_tools=set(h._ignore_tools),
-                )
-            if isinstance(h, ToolCallBudgetHook):
-                return ToolCallBudgetHook(max_calls=h.max_calls)
-            if isinstance(h, PerToolLimitHook):
-                return PerToolLimitHook(
-                    limits=dict(h._limits) if h._limits else None,
-                    default_limit=h._default_limit,
-                    message=h._message,
-                )
-            if isinstance(h, BudgetWarningHook):
-                return BudgetWarningHook(thresholds=h._thresholds, message=h._message)
-            if isinstance(h, StopOnUnknownEffectHook):
-                return StopOnUnknownEffectHook()
-            if isinstance(h, TracingHook):
-                return TracingHook(Tracer())
-            if isinstance(h, PermissionHook):
-                return PermissionHook(h.engine)
-            return h
+                if isinstance(h, ThresholdCompactHook):
+                    tier = cast(_Lit["warning", "error"], h.fire_tier)
+                    return ThresholdCompactHook(h.budget, fire_tier=tier)
+                if isinstance(h, StagnationHook):
+                    return StagnationHook(
+                        threshold=h._threshold,
+                        fingerprint=h._fingerprint_fn,
+                        nudge=h._nudge,
+                        progress=h._progress_fn,
+                        reset_after_nudge=h._reset_after_nudge,
+                        ignore_tools=set(h._ignore_tools),
+                    )
+                if isinstance(h, ToolCallBudgetHook):
+                    return ToolCallBudgetHook(max_calls=h.max_calls)
+                if isinstance(h, PerToolLimitHook):
+                    return PerToolLimitHook(
+                        limits=dict(h._limits) if h._limits else None,
+                        default_limit=h._default_limit,
+                        message=h._message,
+                    )
+                if isinstance(h, BudgetWarningHook):
+                    return BudgetWarningHook(thresholds=h._thresholds, message=h._message)
+                if isinstance(h, StopOnUnknownEffectHook):
+                    return StopOnUnknownEffectHook()
+                if isinstance(h, TracingHook):
+                    return TracingHook(Tracer())
+                if isinstance(h, PermissionHook):
+                    return PermissionHook(h.engine)
+                return h
 
-        source_hooks = list(hooks) if hooks is not None else self.hooks
-        forked_hooks = [_clone_hook(h) for h in source_hooks]
-        parent_hook_ids = {id(h) for h in self.hooks}
+            source_hooks = list(hooks) if hooks is not None else self.hooks
+            forked_hooks = [_clone_hook(h) for h in source_hooks]
+            parent_hook_ids = {id(h) for h in self.hooks}
 
-        child = AgentPreset(
-            config=forked_config,
-            hooks=forked_hooks,
-            tools=forked_tools,
-            state=DefaultState(max_steps=effective_steps),
-            resources=dict(shared_res),
-            owned_resources=[],
-            mcp_adapters=[],
-            builtin_tool_names=list(self.builtin_tool_names),
-            mcp_servers=dict(self.mcp_servers),
-            state_service_handles=[],
-            state_services=dict(self.state_services),
-            model_gateway=None,
-            llm_gateway_enabled=self.llm_gateway_enabled,
-            cartridge_manifest=dict(self.cartridge_manifest),
-        )
-        child._borrowed_resource_ids = frozenset(id(v) for v in shared_res.values())
-        child._borrowed_hook_ids = frozenset(
-            id(h) for h in forked_hooks if id(h) in parent_hook_ids
-        )
-        return child
+            child = AgentPreset(
+                config=forked_config,
+                hooks=forked_hooks,
+                tools=forked_tools,
+                state=DefaultState(max_steps=effective_steps),
+                resources=dict(shared_res),
+                owned_resources=[],
+                mcp_adapters=[],
+                builtin_tool_names=list(self.builtin_tool_names),
+                mcp_servers=dict(self.mcp_servers),
+                state_service_handles=[],
+                state_services=dict(self.state_services),
+                model_gateway=None,
+                llm_gateway_enabled=self.llm_gateway_enabled,
+                cartridge_manifest=dict(self.cartridge_manifest),
+            )
+            child._borrowed_resource_ids = frozenset(id(v) for v in shared_res.values())
+            child._borrowed_hook_ids = frozenset(
+                id(h) for h in forked_hooks if id(h) in parent_hook_ids
+            )
+            return child
 
     def close(self) -> ShutdownReport:
         """Terminate all subprocesses owned by this preset.
@@ -416,6 +442,15 @@ class AgentPreset:
 
         with self._lifecycle_lock:
             self._closed = True
+            hooks_snapshot = [
+                h
+                for h in self.hooks
+                if isinstance(h, LEPHookAdapter) and id(h) not in self._borrowed_hook_ids
+            ]
+            adapters_snapshot, self.mcp_adapters = list(self.mcp_adapters), []
+            handles_snapshot, self.state_service_handles = list(self.state_service_handles), []
+            gateway_snapshot, self.model_gateway = self.model_gateway, None
+            resources_snapshot, self.owned_resources = list(self.owned_resources), []
 
         closed_components: list[str] = []
         errors: list[str] = []
@@ -430,27 +465,21 @@ class AgentPreset:
 
                 logging.getLogger(__name__).warning("error closing %s", label, exc_info=True)
 
-        for hook in self.hooks:
-            if not isinstance(hook, LEPHookAdapter) or id(hook) in self._borrowed_hook_ids:
-                continue
+        for hook in hooks_snapshot:
             _close(hook, "lep_hook")
-        for adapter in self.mcp_adapters:
+        for adapter in adapters_snapshot:
             _close(adapter, "mcp_adapter")
-        self.mcp_adapters = []
-        for handle in self.state_service_handles:
+        for handle in handles_snapshot:
             _close(handle, "state_service")
-        self.state_service_handles = []
-        if self.model_gateway is not None:
-            _close(self.model_gateway, "model_gateway")
-            self.model_gateway = None
+        if gateway_snapshot is not None:
+            _close(gateway_snapshot, "model_gateway")
         closed_ids: set[int] = set()
-        for resource in reversed(self.owned_resources):
+        for resource in reversed(resources_snapshot):
             resource_id = id(resource)
             if resource_id in closed_ids:
                 continue
             closed_ids.add(resource_id)
             _close(resource, "resource")
-        self.owned_resources = []
         return ShutdownReport(tuple(closed_components), tuple(errors))
 
     def __enter__(self) -> "AgentPreset":
@@ -611,7 +640,7 @@ class AgentPreset:
             finally:
                 self._mark_run_finished()
 
-        return _PresetRunIterator(_drive(), self._release_failed_claim)
+        return _PresetRunIterator(_drive(), self._release_failed_claim, self._has_executed)
 
     def run_async(
         self,
@@ -657,7 +686,7 @@ class AgentPreset:
                 finally:
                     self._mark_run_finished()
 
-        return _PresetAsyncIterator(_drive(), self._release_failed_claim)
+        return _PresetAsyncIterator(_drive(), self._release_failed_claim, self._has_executed)
 
     def run_result(self, llm: Any, **kwargs: Any) -> RunResult:
         """Consume :meth:`run` and return its accepted output and stop status.
@@ -700,6 +729,9 @@ class AgentPreset:
                     "or use a preset factory for repeated/concurrent execution"
                 )
             self._run_claimed = True
+
+    def _has_executed(self) -> bool:
+        return getattr(self.state, "llm_calls", 0) > 0 or getattr(self.state, "step_count", 0) > 0
 
     def _release_failed_claim(self) -> None:
         with self._lifecycle_lock:

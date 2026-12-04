@@ -405,6 +405,11 @@ class AgentRuntime:
         """Own setup, persistence, restoration, and release for either driver."""
         if not claimed:
             self._claim(envelope.run_id, token)
+        else:
+            with self._lock:
+                self._ensure_open()
+                if envelope.run_id not in self._active_tokens:
+                    raise RuntimeError("AgentRuntime run must be claimed before execution")
         try:
             with self._lock:
                 self._ensure_open()
@@ -593,7 +598,7 @@ class AgentRuntime:
             )
         except BaseException:
             executor.shutdown(wait=False, cancel_futures=True)
-            self._release(run_envelope.run_id)
+            self._release(run_envelope.run_id, failed_before_start=True)
             raise
         handle = RunHandle(
             run_id=run_envelope.run_id,
@@ -671,6 +676,8 @@ class AgentRuntime:
             self._active_tokens[run_id] = token
             self._started = True
 
-    def _release(self, run_id: str) -> None:
+    def _release(self, run_id: str, *, failed_before_start: bool = False) -> None:
         with self._lock:
             self._active_tokens.pop(run_id, None)
+            if failed_before_start and not self._active_tokens:
+                self._started = False

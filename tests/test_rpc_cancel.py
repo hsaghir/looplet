@@ -32,7 +32,6 @@ from typing import Any
 
 import pytest
 
-from looplet.cartridge.scaffold import scaffold_cartridge
 from looplet.rpc import RPCServer
 from looplet.types import CancelToken
 
@@ -72,23 +71,6 @@ class _BlockingBackend:
 # ── harness ──────────────────────────────────────────────────────────
 
 
-def _scaffold(tmp_path: Path) -> Path:
-    ws = scaffold_cartridge(tmp_path / "w.workspace", name="w", tools=["greet"])
-    (ws / "tools" / "greet" / "tool.yaml").write_text(
-        "name: greet\n"
-        "description: |-\n"
-        "  Greet someone by name.\n"
-        "parameters:\n"
-        "  name:\n"
-        "    type: string\n"
-        "    description: The name to greet.\n"
-    )
-    (ws / "tools" / "greet" / "execute.py").write_text(
-        "def execute(ctx, *, name):\n    return {'greeting': f'Hi {name}'}\n"
-    )
-    return ws
-
-
 def _make_pipe_stream() -> tuple[Any, Any]:
     """Return ``(read_stream, write_stream)`` text wrappers over an OS pipe so
     the test thread can feed the server's reader thread incrementally."""
@@ -106,10 +88,10 @@ def _events(out: io.StringIO) -> list[dict]:
 # ── AC-1/AC-2: wire cancel trips the token and ends with cancelled ───
 
 
-def test_cancel_command_mid_run_emits_cancelled(tmp_path: Path) -> None:
+def test_cancel_command_mid_run_emits_cancelled(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
     """A pre-installed (orchestrator-supplied) token is tripped by the wire
     cancel; the run ends with ``stop_reason='cancelled'``."""
-    ws = _scaffold(tmp_path)
+    ws = rpc_greet_cartridge
     read_stream, write_stream = _make_pipe_stream()
     out = io.StringIO()
     server = RPCServer(in_stream=read_stream, out_stream=out)
@@ -183,11 +165,11 @@ def test_cancel_command_mid_run_emits_cancelled(tmp_path: Path) -> None:
 
 
 def test_cancel_command_creates_token_when_none_preinstalled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, rpc_greet_cartridge: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """When the preset has no cancel token, the server installs its own and the
     wire cancel still stops the run."""
-    ws = _scaffold(tmp_path)
+    ws = rpc_greet_cartridge
     read_stream, write_stream = _make_pipe_stream()
     out = io.StringIO()
     server = RPCServer(in_stream=read_stream, out_stream=out)
@@ -239,11 +221,13 @@ def test_cancel_command_creates_token_when_none_preinstalled(
     assert done[0]["stop_reason"] == "cancelled"
 
 
-def test_uncancelled_run_still_completes_and_reader_is_clean(tmp_path: Path) -> None:
+def test_uncancelled_run_still_completes_and_reader_is_clean(
+    tmp_path: Path, rpc_greet_cartridge: Path
+) -> None:
     """The reader-thread machinery must not change the normal (no-cancel) path:
     a run that is never cancelled streams to ``done`` and the reader winds down
     cleanly on EOF."""
-    ws = _scaffold(tmp_path)
+    ws = rpc_greet_cartridge
     read_stream, write_stream = _make_pipe_stream()
     out = io.StringIO()
     server = RPCServer(in_stream=read_stream, out_stream=out)

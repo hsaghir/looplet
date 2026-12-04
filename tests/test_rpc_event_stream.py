@@ -21,7 +21,6 @@ import json
 from pathlib import Path
 
 from looplet.cartridge import cartridge_to_preset
-from looplet.cartridge.scaffold import scaffold_cartridge
 from looplet.events import EventPayload, LifecycleEvent
 from looplet.rpc import RPCServer
 from looplet.testing import MockLLMBackend
@@ -46,28 +45,7 @@ def _drive(commands: list[dict]) -> list[dict]:
     return [json.loads(line) for line in out_buf.read().splitlines() if line.strip()]
 
 
-def _scaffold(tmp_path: Path) -> Path:
-    ws = scaffold_cartridge(tmp_path / "w.workspace", name="w", tools=["greet"])
-    # Declare the `name` parameter so the dispatcher accepts the call (an
-    # empty ``parameters: {}`` would reject every greet with a VALIDATION
-    # error, firing POST_TOOL_FAILURE instead of POST_TOOL_USE).
-    (ws / "tools" / "greet" / "tool.yaml").write_text(
-        "name: greet\n"
-        "description: |-\n"
-        "  Greet someone by name.\n"
-        "parameters:\n"
-        "  name:\n"
-        "    type: string\n"
-        "    description: The name to greet.\n"
-    )
-    (ws / "tools" / "greet" / "execute.py").write_text(
-        "def execute(ctx, *, name):\n    return {'greeting': f'Hi {name}'}\n"
-    )
-    return ws
-
-
-def _run_events(tmp_path: Path) -> list[dict]:
-    ws = _scaffold(tmp_path)
+def _run_events(ws: Path, tmp_path: Path) -> list[dict]:
     return _drive(
         [
             {"cmd": "load_workspace", "path": str(ws), "runtime": {"workspace": str(tmp_path)}},
@@ -81,8 +59,8 @@ def _run_events(tmp_path: Path) -> list[dict]:
 # ── AC-1: every LifecycleEvent arrives as an `event` frame ───────────
 
 
-def test_lifecycle_events_stream_as_event_frames(tmp_path: Path) -> None:
-    events = _run_events(tmp_path)
+def test_lifecycle_events_stream_as_event_frames(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
+    events = _run_events(rpc_greet_cartridge, tmp_path)
     event_frames = [e for e in events if e["event"] == "event"]
     assert event_frames, "no `event` frames were streamed during run"
 
@@ -99,8 +77,10 @@ def test_lifecycle_events_stream_as_event_frames(tmp_path: Path) -> None:
         assert required in kinds, f"missing lifecycle event {required!r}; got {sorted(kinds)}"
 
 
-def test_every_event_frame_has_kind_step_num_payload(tmp_path: Path) -> None:
-    events = _run_events(tmp_path)
+def test_every_event_frame_has_kind_step_num_payload(
+    tmp_path: Path, rpc_greet_cartridge: Path
+) -> None:
+    events = _run_events(rpc_greet_cartridge, tmp_path)
     event_frames = [e for e in events if e["event"] == "event"]
     assert event_frames
     valid_kinds = set(LifecycleEvent.__members__.values())
@@ -118,8 +98,8 @@ def test_every_event_frame_has_kind_step_num_payload(tmp_path: Path) -> None:
 # ── AC-2: existing `step` frames unchanged; serialisation safe ───────
 
 
-def test_step_frames_unchanged_alongside_events(tmp_path: Path) -> None:
-    events = _run_events(tmp_path)
+def test_step_frames_unchanged_alongside_events(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
+    events = _run_events(rpc_greet_cartridge, tmp_path)
     step_frames = [e for e in events if e["event"] == "step"]
     assert step_frames, "step frames must still be emitted"
     # Exact legacy shape: {event, step_num, step:{...with tool_call...}}.
@@ -134,7 +114,7 @@ def test_step_frames_unchanged_alongside_events(tmp_path: Path) -> None:
     assert len(done) == 1 and done[0]["steps"] >= 2
 
 
-def test_hook_decision_event_streamed(tmp_path: Path) -> None:
+def test_hook_decision_event_streamed(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
     """A non-noop HookDecision surfaces as a ``hook_decision`` event frame."""
     from looplet import InjectContext
 
@@ -148,7 +128,7 @@ def test_hook_decision_event_streamed(tmp_path: Path) -> None:
                 return InjectContext("remember to finish")
             return None
 
-    ws = _scaffold(tmp_path)
+    ws = rpc_greet_cartridge
     out_buf = io.StringIO()
     server = RPCServer(in_stream=io.StringIO(), out_stream=out_buf)
     server.cmd_load_workspace({"path": str(ws), "runtime": {"workspace": str(tmp_path)}})

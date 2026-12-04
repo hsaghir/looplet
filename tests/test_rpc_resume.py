@@ -27,7 +27,6 @@ import json
 from pathlib import Path
 from typing import Any
 
-from looplet.cartridge.scaffold import scaffold_cartridge
 from looplet.checkpoint import FileCheckpointStore
 from looplet.rpc import RPCServer
 from looplet.testing import MockLLMBackend
@@ -55,25 +54,6 @@ def make_greet_then_done_backend() -> MockLLMBackend:
 # ── harness ──────────────────────────────────────────────────────────
 
 
-def _scaffold(tmp_path: Path) -> Path:
-    ws = scaffold_cartridge(tmp_path / "w.workspace", name="w", tools=["greet"])
-    # A real parameters block so the dispatcher accepts greet (an empty
-    # ``parameters: {}`` rejects every call with a VALIDATION error).
-    (ws / "tools" / "greet" / "tool.yaml").write_text(
-        "name: greet\n"
-        "description: |-\n"
-        "  Greet someone by name.\n"
-        "parameters:\n"
-        "  name:\n"
-        "    type: string\n"
-        "    description: The name to greet.\n"
-    )
-    (ws / "tools" / "greet" / "execute.py").write_text(
-        "def execute(ctx, *, name):\n    return {'greeting': f'Hi {name}'}\n"
-    )
-    return ws
-
-
 def _server(ws: Path, tmp_path: Path, *, backend: Any) -> tuple[RPCServer, io.StringIO]:
     """A freshly loaded RPCServer - models a distinct process per call."""
     out = io.StringIO()
@@ -95,9 +75,9 @@ def _frames(out: io.StringIO, event: str) -> list[dict]:
 # ── AC-1: checkpoint frames emitted on checkpoint writes ─────────────
 
 
-def test_run_emits_checkpoint_frames(tmp_path: Path) -> None:
+def test_run_emits_checkpoint_frames(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
     ck = tmp_path / "ckpts"
-    ws = _scaffold(tmp_path)
+    ws = rpc_greet_cartridge
     server, out = _server(ws, tmp_path, backend=make_greet_only_backend())
     server.cmd_run({"task": {"goal": "greet"}, "max_steps": 3, "checkpoint_dir": str(ck)})
 
@@ -117,9 +97,11 @@ def test_run_emits_checkpoint_frames(tmp_path: Path) -> None:
     assert order.index("done") == len(order) - 1, "done must be the final frame"
 
 
-def test_no_checkpoint_frames_without_checkpoint_dir(tmp_path: Path) -> None:
+def test_no_checkpoint_frames_without_checkpoint_dir(
+    tmp_path: Path, rpc_greet_cartridge: Path
+) -> None:
     # Back-compat: a plain run (no checkpoint_dir) emits NO checkpoint frames.
-    ws = _scaffold(tmp_path)
+    ws = rpc_greet_cartridge
     server, out = _server(ws, tmp_path, backend=make_greet_then_done_backend())
     server.cmd_run({"task": {"goal": "greet"}, "max_steps": 5})
     assert _frames(out, "checkpoint") == []
@@ -129,9 +111,11 @@ def test_no_checkpoint_frames_without_checkpoint_dir(tmp_path: Path) -> None:
 # ── AC-1/AC-2: resume in a fresh process continues at N+1, state preserved ──
 
 
-def test_resume_from_checkpoint_continues_at_next_step(tmp_path: Path) -> None:
+def test_resume_from_checkpoint_continues_at_next_step(
+    tmp_path: Path, rpc_greet_cartridge: Path
+) -> None:
     ck = tmp_path / "ckpts"
-    ws = _scaffold(tmp_path)
+    ws = rpc_greet_cartridge
 
     # --- original run (process #1): two greet steps, hits max_steps=2 ---
     server1, out1 = _server(ws, tmp_path, backend=make_greet_only_backend())
@@ -173,11 +157,11 @@ def test_resume_from_checkpoint_continues_at_next_step(tmp_path: Path) -> None:
     assert max(steps_in_log) >= 3, "resumed continuation not recorded in the session log"
 
 
-def test_resume_over_the_wire_via_serve_forever(tmp_path: Path) -> None:
+def test_resume_over_the_wire_via_serve_forever(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
     # Same as above but driven entirely through the JSONL command stream, so
     # `resume` is exercised as a real inbound wire command end-to-end.
     ck = tmp_path / "ckpts"
-    ws = _scaffold(tmp_path)
+    ws = rpc_greet_cartridge
 
     server1, out1 = _server(ws, tmp_path, backend=make_greet_only_backend())
     server1.cmd_run({"task": {"goal": "greet"}, "max_steps": 2, "checkpoint_dir": str(ck)})
@@ -206,11 +190,11 @@ def test_resume_over_the_wire_via_serve_forever(tmp_path: Path) -> None:
     assert len(done) == 1 and done[0]["stop_reason"] == "done"
 
 
-def test_resume_by_id_against_checkpoint_dir(tmp_path: Path) -> None:
+def test_resume_by_id_against_checkpoint_dir(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
     # Resume accepts a bare checkpoint id (resolved against checkpoint_dir via
     # FileCheckpointStore), not only an absolute path.
     ck = tmp_path / "ckpts"
-    ws = _scaffold(tmp_path)
+    ws = rpc_greet_cartridge
     server1, out1 = _server(ws, tmp_path, backend=make_greet_only_backend())
     server1.cmd_run({"task": {"goal": "greet"}, "max_steps": 2, "checkpoint_dir": str(ck)})
 
@@ -227,8 +211,8 @@ def test_resume_by_id_against_checkpoint_dir(tmp_path: Path) -> None:
     assert steps2 and steps2[0]["step_num"] == 3
 
 
-def test_resume_missing_checkpoint_raises(tmp_path: Path) -> None:
-    ws = _scaffold(tmp_path)
+def test_resume_missing_checkpoint_raises(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
+    ws = rpc_greet_cartridge
     server, _out = _server(ws, tmp_path, backend=make_greet_then_done_backend())
     try:
         server.cmd_resume(
@@ -240,7 +224,9 @@ def test_resume_missing_checkpoint_raises(tmp_path: Path) -> None:
         raise AssertionError("resume from a missing checkpoint must raise ValueError")
 
 
-def test_resume_path_rejects_mismatched_run_identity(tmp_path: Path) -> None:
+def test_resume_path_rejects_mismatched_run_identity(
+    tmp_path: Path, rpc_greet_cartridge: Path
+) -> None:
     ck = tmp_path / "checkpoint.json"
     checkpoint = {
         "step_number": 1,
@@ -252,7 +238,7 @@ def test_resume_path_rejects_mismatched_run_identity(tmp_path: Path) -> None:
         "run_envelope": {"run_id": "run-a"},
     }
     ck.write_text(json.dumps(checkpoint))
-    ws = _scaffold(tmp_path)
+    ws = rpc_greet_cartridge
     server, _out = _server(ws, tmp_path, backend=make_greet_then_done_backend())
 
     try:

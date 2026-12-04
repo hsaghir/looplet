@@ -385,7 +385,6 @@ def test_run_cartridge_evals_max_concurrency_preserves_order_and_runs_in_paralle
     class ConcurrentBackend:
         def generate(self, prompt: str, **kwargs) -> str:
             barrier.wait()
-            time.sleep(0.01)
             return json.dumps({"tool": "done", "args": {"summary": "ok"}})
 
     records = run_cartridge_evals(

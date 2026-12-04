@@ -9,7 +9,6 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -1437,10 +1436,22 @@ class TestFileCheckpointStore:
 # ── CheckpointHook ─────────────────────────────────────────────────
 
 
+class _RecordingStore:
+    def __init__(self) -> None:
+        self.saved: list[tuple[Checkpoint, str]] = []
+        self.by_key: dict[str, Checkpoint] = {}
+
+    def save(self, checkpoint: Checkpoint, key: str) -> None:
+        self.saved.append((checkpoint, key))
+        self.by_key[key] = checkpoint
+
+    def load(self, key: str) -> Checkpoint | None:
+        return self.by_key.get(key)
+
+
 class TestCheckpointHook:
-    def _make_store(self) -> MagicMock:
-        store = MagicMock(spec=["save", "load"])
-        return store
+    def _make_store(self) -> _RecordingStore:
+        return _RecordingStore()
 
     def _make_tool_call_result(self) -> tuple[Any, Any]:
         from looplet.types import ToolCall, ToolResult
@@ -1458,13 +1469,14 @@ class TestCheckpointHook:
             return _make_checkpoint(step=step_num)
 
         hook = CheckpointHook(store=store, save_every_n_steps=5, get_checkpoint_data=get_data)
-        state = MagicMock()
-        session_log = MagicMock()
+        state = DefaultState()
+        session_log = SessionLog()
         tc, tr = self._make_tool_call_result()
         for n in range(1, 11):
             hook.post_dispatch(state, session_log, tc, tr, n)
+            hook.post_step(state, session_log, n)
 
-        assert store.save.call_count == 2  # steps 5 and 10
+        assert len(store.saved) == 2  # steps 5 and 10
         assert saved == [5, 10]
 
     def test_hook_saves_at_correct_steps(self) -> None:
@@ -1476,11 +1488,12 @@ class TestCheckpointHook:
             return _make_checkpoint(step=step_num)
 
         hook = CheckpointHook(store=store, save_every_n_steps=3, get_checkpoint_data=get_data)
-        state = MagicMock()
-        session_log = MagicMock()
+        state = DefaultState()
+        session_log = SessionLog()
         tc, tr = self._make_tool_call_result()
         for n in range(1, 10):
             hook.post_dispatch(state, session_log, tc, tr, n)
+            hook.post_step(state, session_log, n)
 
         assert captured_steps == [3, 6, 9]
 
@@ -1491,12 +1504,13 @@ class TestCheckpointHook:
             save_every_n_steps=10,
             get_checkpoint_data=lambda n: _make_checkpoint(step=n),
         )
-        state = MagicMock()
-        session_log = MagicMock()
+        state = DefaultState()
+        session_log = SessionLog()
         tc, tr = self._make_tool_call_result()
         for n in range(1, 9):
             hook.post_dispatch(state, session_log, tc, tr, n)
-        assert store.save.call_count == 0
+            hook.post_step(state, session_log, n)
+        assert store.saved == []
 
     def test_hook_uses_step_number_as_key(self) -> None:
         store = self._make_store()
@@ -1505,17 +1519,19 @@ class TestCheckpointHook:
             save_every_n_steps=5,
             get_checkpoint_data=lambda n: _make_checkpoint(step=n),
         )
-        state = MagicMock()
-        session_log = MagicMock()
+        state = DefaultState()
+        session_log = SessionLog()
         tc, tr = self._make_tool_call_result()
         for n in range(1, 6):
             hook.post_dispatch(state, session_log, tc, tr, n)
-        call_args = store.save.call_args
-        assert call_args is not None
-        _, key = call_args[0]
+            hook.post_step(state, session_log, n)
+        assert store.saved
+        _, key = store.saved[-1]
         assert "5" in key
 
     def test_real_loop_state_defers_save_until_post_step(self) -> None:
+        from looplet.types import Step
+
         store = self._make_store()
         captured_lengths: list[int] = []
 
@@ -1523,15 +1539,14 @@ class TestCheckpointHook:
             captured_lengths.append(len(state.steps))
             return _make_checkpoint(step=step_num)
 
-        state = MagicMock()
-        state.steps = []
-        session_log = MagicMock()
+        state = DefaultState()
+        session_log = SessionLog()
         tc, tr = self._make_tool_call_result()
         hook = CheckpointHook(store=store, get_checkpoint_data=get_data, save_every_n_steps=1)
 
         hook.post_dispatch(state, session_log, tc, tr, 1)
         assert captured_lengths == []
-        state.steps.append(object())
+        state.steps.append(Step(number=1, tool_call=tc, tool_result=tr))
         hook.post_step(state, session_log, 1)
 
         assert captured_lengths == [1]
@@ -1604,15 +1619,14 @@ class TestCheckpointHook:
             store=store,
             get_checkpoint_data=lambda n: _make_checkpoint(step=n),
         )
-        state = MagicMock()
-        session_log = MagicMock()
-        context = MagicMock()
-        tc, tr = self._make_tool_call_result()
-        hook.pre_prompt(state, session_log, context, 1)
+        state = DefaultState()
+        session_log = SessionLog()
+        tc, _ = self._make_tool_call_result()
+        hook.pre_prompt(state, session_log, None, 1)
         hook.pre_dispatch(state, session_log, tc, 1)
-        hook.check_done(state, session_log, context, 1)
+        hook.check_done(state, session_log, None, 1)
         hook.should_stop(state, 1, 0)
-        hook.on_loop_end(state, session_log, context, MagicMock())
+        hook.on_loop_end(state, session_log, None, None)
 
     def test_pre_dispatch_returns_none(self) -> None:
         store = self._make_store()
@@ -1621,7 +1635,7 @@ class TestCheckpointHook:
             get_checkpoint_data=lambda n: _make_checkpoint(step=n),
         )
         tc, _ = self._make_tool_call_result()
-        result = hook.pre_dispatch(MagicMock(), MagicMock(), tc, 1)
+        result = hook.pre_dispatch(DefaultState(), SessionLog(), tc, 1)
         assert result is None
 
     def test_check_done_returns_none(self) -> None:
@@ -1630,7 +1644,7 @@ class TestCheckpointHook:
             store=store,
             get_checkpoint_data=lambda n: _make_checkpoint(step=n),
         )
-        assert hook.check_done(MagicMock(), MagicMock(), MagicMock(), 1) is None
+        assert hook.check_done(DefaultState(), SessionLog(), None, 1) is None
 
     def test_should_stop_returns_false(self) -> None:
         store = self._make_store()
@@ -1638,7 +1652,7 @@ class TestCheckpointHook:
             store=store,
             get_checkpoint_data=lambda n: _make_checkpoint(step=n),
         )
-        assert hook.should_stop(MagicMock(), 1, 0) is False
+        assert hook.should_stop(DefaultState(), 1, 0) is False
 
 
 # ── resume_loop_state ───────────────────────────────────────────────

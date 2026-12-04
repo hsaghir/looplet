@@ -1562,7 +1562,6 @@ class TestBatchDispatch:
 
     def test_concurrent_batch_honors_worker_cap(self):
         import threading
-        import time
 
         from looplet.tools import BaseToolRegistry, ToolSpec
         from looplet.types import ToolCall
@@ -1576,10 +1575,12 @@ class TestBatchDispatch:
             with lock:
                 active += 1
                 peak = max(peak, active)
-            time.sleep(0.01)
-            with lock:
-                active -= 1
-            return kwargs
+            try:
+                assert active == 1
+                return kwargs
+            finally:
+                with lock:
+                    active -= 1
 
         reg = BaseToolRegistry()
         reg.register(

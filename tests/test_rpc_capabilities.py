@@ -19,7 +19,6 @@ from pathlib import Path
 
 from looplet.capabilities import ExecutionPolicy
 from looplet.cartridge import cartridge_to_preset
-from looplet.cartridge.scaffold import scaffold_cartridge
 from looplet.loop import LoopConfig
 from looplet.rpc import STOP_REASONS, RPCServer, _capabilities
 from looplet.testing import MockLLMBackend
@@ -60,14 +59,6 @@ def _drive(commands: list[dict]) -> list[dict]:
     return [json.loads(line) for line in out_buf.read().splitlines() if line.strip()]
 
 
-def _scaffold(tmp_path: Path) -> Path:
-    ws = scaffold_cartridge(tmp_path / "w.workspace", name="w", tools=["greet"])
-    (ws / "tools" / "greet" / "execute.py").write_text(
-        "def execute(ctx, *, name):\n    return {'greeting': f'Hi {name}'}\n"
-    )
-    return ws
-
-
 class _FakePreset:
     """Minimal preset-like object for unit-testing ``_capabilities``."""
 
@@ -87,8 +78,10 @@ class _FakePreset:
 # ── AC-1: load_workspace ready carries the capabilities dict ─────────
 
 
-def test_load_workspace_ready_carries_capabilities(tmp_path: Path) -> None:
-    ws = _scaffold(tmp_path)
+def test_load_workspace_ready_carries_capabilities(
+    tmp_path: Path, rpc_greet_cartridge: Path
+) -> None:
+    ws = rpc_greet_cartridge
     events = _drive(
         [
             {"cmd": "load_workspace", "path": str(ws), "runtime": {"workspace": str(tmp_path)}},
@@ -104,8 +97,8 @@ def test_load_workspace_ready_carries_capabilities(tmp_path: Path) -> None:
     assert isinstance(ready["tools"], list)
 
 
-def test_capabilities_stop_reasons_enum(tmp_path: Path) -> None:
-    ws = _scaffold(tmp_path)
+def test_capabilities_stop_reasons_enum(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
+    ws = rpc_greet_cartridge
     events = _drive(
         [
             {"cmd": "load_workspace", "path": str(ws), "runtime": {"workspace": str(tmp_path)}},
@@ -116,10 +109,10 @@ def test_capabilities_stop_reasons_enum(tmp_path: Path) -> None:
     assert ready["capabilities"]["stop_reasons"] == EXPECTED_STOP_REASONS
 
 
-def test_plain_cartridge_capability_defaults(tmp_path: Path) -> None:
+def test_plain_cartridge_capability_defaults(tmp_path: Path, rpc_greet_cartridge: Path) -> None:
     """A vanilla scaffolded cartridge has no permission hook or cost sink,
     but the server always offers events + cancel + checkpoint."""
-    ws = _scaffold(tmp_path)
+    ws = rpc_greet_cartridge
     preset = cartridge_to_preset(str(ws), runtime={"workspace": str(tmp_path)})
     caps = _capabilities(preset)
     assert caps["permission_authority"] is False

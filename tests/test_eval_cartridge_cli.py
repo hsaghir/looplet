@@ -15,7 +15,6 @@ import os
 import stat
 import sys
 from pathlib import Path
-from types import ModuleType
 from unittest.mock import patch
 
 import pytest
@@ -170,7 +169,7 @@ def _make_cartridge(root: Path, *, with_evals: bool = True) -> Path:
 @pytest.mark.parametrize("passed", [False, True])
 @pytest.mark.parametrize("save", [False, True])
 def test_python_factory_cli_evaluates_cases_without_packaging(
-    tmp_path, monkeypatch, capsys, passed, save
+    tmp_path, register_factory_module, capsys, passed, save
 ):
     from looplet import minimal_preset
 
@@ -194,9 +193,7 @@ def test_python_factory_cli_evaluates_cases_without_packaging(
         preset.owned_resources.append(Resource())
         return preset
 
-    module = ModuleType("test_eval_python_factory")
-    module.build = build
-    monkeypatch.setitem(sys.modules, module.__name__, module)
+    factory_ref = register_factory_module("test_eval_python_factory", build)
     definitions = tmp_path / "evals"
     (definitions / "cases").mkdir(parents=True)
     (definitions / "eval_answer.py").write_text(
@@ -220,7 +217,7 @@ def test_python_factory_cli_evaluates_cases_without_packaging(
     arguments = [
         "run",
         "--factory",
-        f"{module.__name__}:build",
+        factory_ref,
         "--evals",
         str(definitions),
         "--max-steps",
@@ -259,7 +256,7 @@ def test_python_factory_cli_evaluates_cases_without_packaging(
                     "replay",
                     str(source),
                     "--factory",
-                    f"{module.__name__}:build",
+                    factory_ref,
                     "--evals",
                     str(definitions),
                     "--workspace",
@@ -321,7 +318,9 @@ def test_python_factory_eval_preflight_has_actionable_errors(
     assert not (tmp_path / ".looplet").exists()
 
 
-def test_python_factory_eval_build_failure_cleans_all_unsaved_cases(tmp_path, monkeypatch, capsys):
+def test_python_factory_eval_build_failure_cleans_all_unsaved_cases(
+    tmp_path, register_factory_module, capsys
+):
     from looplet import minimal_preset
 
     workspaces = []
@@ -336,9 +335,7 @@ def test_python_factory_eval_build_failure_cleans_all_unsaved_cases(tmp_path, mo
 
         return minimal_preset(tools=[done], max_steps=runtime.max_steps, validate=True)
 
-    module = ModuleType("test_eval_factory_failure")
-    module.build = build
-    monkeypatch.setitem(sys.modules, module.__name__, module)
+    factory_ref = register_factory_module("test_eval_factory_failure", build)
     definitions = tmp_path / "evals"
     (definitions / "cases").mkdir(parents=True)
     (definitions / "eval_done.py").write_text("def eval_done(ctx):\n    return ctx.completed\n")
@@ -352,7 +349,7 @@ def test_python_factory_eval_build_failure_cleans_all_unsaved_cases(tmp_path, mo
             [
                 "run",
                 "--factory",
-                f"{module.__name__}:build",
+                factory_ref,
                 "--evals",
                 str(definitions),
                 "--no-save",

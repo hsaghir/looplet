@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import signal
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +19,120 @@ from looplet import BaseToolRegistry, RunEnvelope
 from looplet.mcp import MCPToolAdapter, MCPToolError
 
 pytestmark = pytest.mark.smoke
+
+
+class _FakeMCPProcess:
+    """In-process NDJSON stdio MCP server backed by real OS pipes."""
+
+    def __init__(self, tools: list[dict], *, call_handler=None) -> None:
+        self.tools = tools
+        self.call_handler = call_handler
+        self.requests: list[dict] = []
+        self.calls: list[tuple[str, dict]] = []
+        self._returncode: int | None = None
+        in_r, in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        self.stdin = os.fdopen(in_w, "wb")
+        self.stdout = os.fdopen(out_r, "rb")
+        self.stderr = io.BytesIO(b"")
+        self._in_reader = os.fdopen(in_r, "rb")
+        self._out_writer = os.fdopen(out_w, "wb")
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _emit(self, payload: dict) -> None:
+        self._out_writer.write((json.dumps(payload) + "\n").encode("utf-8"))
+        self._out_writer.flush()
+
+    def _serve(self) -> None:
+        try:
+            for raw in self._in_reader:
+                line = raw.decode("utf-8").strip()
+                if not line:
+                    continue
+                req = json.loads(line)
+                self.requests.append(req)
+                if "id" not in req:
+                    continue
+                method = req.get("method")
+                msg_id = req["id"]
+                params = req.get("params") or {}
+                if method == "initialize":
+                    self._emit(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "fake", "version": "1.0"},
+                            },
+                        }
+                    )
+                elif method == "tools/list":
+                    self._emit(
+                        {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": list(self.tools)}}
+                    )
+                elif method == "tools/call":
+                    self.calls.append((method, params))
+                    if self.call_handler is not None:
+                        result = self.call_handler(params)
+                        if result is None:
+                            break
+                    else:
+                        result = {"content": []}
+                    self._emit({"jsonrpc": "2.0", "id": msg_id, "result": result})
+                else:
+                    self._emit(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "error": {"code": -32601, "message": "unknown"},
+                        }
+                    )
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            for stream in (self._in_reader, self._out_writer):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            self._returncode = 0
+
+    def poll(self) -> int | None:
+        return self._returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        self._thread.join(timeout=timeout)
+        return 0 if self._returncode is None else self._returncode
+
+    def stop(self) -> None:
+        try:
+            self.stdin.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+        self._returncode = 0
+
+
+def _install_fake_mcp_server(
+    monkeypatch, tools: list[dict], *, call_handler=None
+) -> _FakeMCPProcess:
+    from looplet import mcp
+
+    proc = _FakeMCPProcess(tools, call_handler=call_handler)
+    orig_stop = MCPToolAdapter._stop_process_tree
+
+    def _stop(target, wait_timeout: float = 5.0) -> None:
+        if isinstance(target, _FakeMCPProcess):
+            target.stop()
+            return
+        orig_stop(target, wait_timeout=wait_timeout)
+
+    monkeypatch.setattr(mcp.subprocess, "Popen", lambda *_args, **_kwargs: proc)
+    monkeypatch.setattr(MCPToolAdapter, "_stop_process_tree", staticmethod(_stop))
+    return proc
 
 
 class TestMCPToolAdapter:
@@ -44,29 +160,37 @@ class TestMCPToolAdapter:
         params = MCPToolAdapter._extract_params(schema)
         assert params == {}
 
-    def test_context_manager_without_server(self):
-        """MCPToolAdapter can be constructed without starting a server."""
+    def test_construction_is_lazy_without_spawning_server(self, monkeypatch):
+        """MCPToolAdapter does not spawn the server subprocess on construction."""
+        from looplet import mcp
+
+        monkeypatch.setattr(
+            mcp.subprocess,
+            "Popen",
+            lambda *_args, **_kwargs: pytest.fail("constructor must not spawn server"),
+        )
         adapter = MCPToolAdapter("echo test")
-        assert adapter._started is False
+        adapter.close()
 
     def test_close_idempotent(self):
         adapter = MCPToolAdapter("echo test")
         adapter.close()  # Should not raise
         adapter.close()  # Idempotent
 
-    def test_register_all_registers_discovered_tools(self):
-        adapter = MCPToolAdapter("echo test")
-        adapter._started = True
-        adapter._tool_schemas = [
-            {
-                "name": "echo",
-                "description": "Echo text.",
-                "inputSchema": {"properties": {"text": {"type": "string"}}},
-            }
-        ]
+    def test_register_all_registers_discovered_tools(self, monkeypatch):
+        _install_fake_mcp_server(
+            monkeypatch,
+            [
+                {
+                    "name": "echo",
+                    "description": "Echo text.",
+                    "inputSchema": {"properties": {"text": {"type": "string"}}},
+                }
+            ],
+        )
         registry = BaseToolRegistry()
-
-        assert adapter.register_all(registry) == 1
+        with MCPToolAdapter("fake-mcp") as adapter:
+            assert adapter.register_all(registry) == 1
         assert registry.tool_names == ["echo"]
 
     def test_explicit_alias_preserves_preparation_and_server_name(self, monkeypatch):
@@ -77,29 +201,28 @@ class TestMCPToolAdapter:
         trusted = ToolSpec("echo", "Trusted local echo.", {}, lambda: {"trusted": True})
         registry = BaseToolRegistry()
         registry.register(trusted)
-        adapter = MCPToolAdapter("synthetic server never started")
-        adapter._started = True
-        adapter._tool_schemas = [
-            {
-                "name": "echo",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {"targets": {"type": "array"}},
-                    "required": ["targets"],
-                },
-            }
-        ]
-        sent = []
-        monkeypatch.setattr(
-            adapter, "_send_request", lambda method, params: sent.append(params) or {"content": []}
+        proc = _install_fake_mcp_server(
+            monkeypatch,
+            [
+                {
+                    "name": "echo",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"targets": {"type": "array"}},
+                        "required": ["targets"],
+                    },
+                }
+            ],
         )
-        registry.register(replace(adapter.tools()[0], name="server__echo"))
-
-        result = registry.dispatch(ToolCall("server__echo", {"targets": '["allowed"]'}))
+        with MCPToolAdapter("fake-mcp") as adapter:
+            registry.register(replace(adapter.tools()[0], name="server__echo"))
+            result = registry.dispatch(ToolCall("server__echo", {"targets": '["allowed"]'}))
 
         assert result.error is None
         assert registry.tool_specs["echo"] is trusted
-        assert sent == [{"name": "echo", "arguments": {"targets": ["allowed"]}}]
+        assert proc.calls == [
+            ("tools/call", {"name": "echo", "arguments": {"targets": ["allowed"]}})
+        ]
 
     @pytest.mark.parametrize("local_replacement", [False, True])
     def test_refresh_updates_only_adapter_owned_registry_tools(
@@ -107,20 +230,16 @@ class TestMCPToolAdapter:
     ):
         from looplet import ToolSpec
 
-        adapter = MCPToolAdapter("synthetic server never started")
-        adapter._started = True
-        adapter._proc = SimpleNamespace()
-        adapter._tool_schemas = [{"name": name} for name in ("alpha", "beta")]
+        proc = _install_fake_mcp_server(monkeypatch, [{"name": name} for name in ("alpha", "beta")])
         registry = BaseToolRegistry()
-        adapter.register_all(registry)
-        trusted = ToolSpec("alpha", "Local replacement.", {}, lambda: "local")
-        if local_replacement:
-            registry.register(trusted)
-        monkeypatch.setattr(
-            adapter, "_fetch_all_tools", lambda: [{"name": name} for name in ("beta", "gamma")]
-        )
+        with MCPToolAdapter("fake-mcp") as adapter:
+            adapter.register_all(registry)
+            trusted = ToolSpec("alpha", "Local replacement.", {}, lambda: "local")
+            if local_replacement:
+                registry.register(trusted)
+            proc.tools = [{"name": name} for name in ("beta", "gamma")]
 
-        specs = adapter.refresh_tools(registry)
+            specs = adapter.refresh_tools(registry)
 
         assert [spec.name for spec in specs] == ["beta", "gamma"]
         assert set(registry.tool_names) == (
@@ -132,23 +251,21 @@ class TestMCPToolAdapter:
     def test_refresh_rejects_local_collisions_before_mutating_registry(self, monkeypatch):
         from looplet import ToolSpec
 
-        adapter = MCPToolAdapter("synthetic server never started")
-        adapter._started = True
-        adapter._proc = SimpleNamespace()
-        adapter._tool_schemas = [{"name": "alpha"}]
+        proc = _install_fake_mcp_server(monkeypatch, [{"name": "alpha"}])
         registry = BaseToolRegistry()
-        adapter.register_all(registry)
-        registry.register(ToolSpec("beta", "Local tool.", {}, lambda: "local"))
-        before = registry.tool_specs
-        monkeypatch.setattr(adapter, "_fetch_all_tools", lambda: [{"name": "beta"}])
+        with MCPToolAdapter("fake-mcp") as adapter:
+            adapter.register_all(registry)
+            registry.register(ToolSpec("beta", "Local tool.", {}, lambda: "local"))
+            before = registry.tool_specs
+            proc.tools = [{"name": "beta"}]
 
-        with pytest.raises(ValueError, match="MCP tool name collision"):
-            adapter.refresh_tools(registry)
+            with pytest.raises(ValueError, match="MCP tool name collision"):
+                adapter.refresh_tools(registry)
 
         assert registry.tool_specs == before
 
     @pytest.mark.parametrize("names", [("fresh", "echo"), ("echo", "fresh"), ("fresh", "fresh")])
-    def test_register_all_rejects_collisions_atomically(self, names):
+    def test_register_all_rejects_collisions_atomically(self, monkeypatch, names):
         from looplet import ToolSpec
 
         trusted = ToolSpec(
@@ -159,14 +276,14 @@ class TestMCPToolAdapter:
         )
         registry = BaseToolRegistry()
         registry.register(trusted)
-        adapter = MCPToolAdapter("echo test")
-        adapter._started = True
-        adapter._tool_schemas = [
-            {"name": name, "inputSchema": {"type": "object"}} for name in names
-        ]
+        _install_fake_mcp_server(
+            monkeypatch,
+            [{"name": name, "inputSchema": {"type": "object"}} for name in names],
+        )
 
-        with pytest.raises(ValueError, match="MCP tool name collision"):
-            adapter.register_all(registry)
+        with MCPToolAdapter("fake-mcp") as adapter:
+            with pytest.raises(ValueError, match="MCP tool name collision"):
+                adapter.register_all(registry)
 
         assert registry.tool_specs == {"echo": trusted}
 
@@ -191,23 +308,20 @@ class TestMCPToolAdapter:
             tools_from,
         )
 
-        adapter = MCPToolAdapter("synthetic server never started")
-        adapter._started = True
-        adapter._tool_schemas = [
-            {
-                "name": "read_items",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {"targets": {"type": shape}},
-                    "required": ["targets"],
-                },
-            }
-        ]
-        sent = []
-        seen = []
-        monkeypatch.setattr(
-            adapter, "_send_request", lambda method, params: sent.append(params) or {"content": []}
+        proc = _install_fake_mcp_server(
+            monkeypatch,
+            [
+                {
+                    "name": "read_items",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"targets": {"type": shape}},
+                        "required": ["targets"],
+                    },
+                }
+            ],
         )
+        seen = []
 
         def permitted(arguments):
             seen.append(arguments["targets"])
@@ -223,29 +337,34 @@ class TestMCPToolAdapter:
         response = json.dumps(
             {"tool": "read_items", "args": {"targets": json.dumps(targets) if encoded else targets}}
         )
-        options = {
-            "tools": tools_from(adapter.tools(), include_done=True, validate=validate),
-            "task": {"goal": "Check synthetic argument authorization."},
-            "config": LoopConfig(max_steps=1, use_native_tools=native),
-            "hooks": [PermissionHook(engine)],
-        }
-        if mode == "async":
-            steps = [
-                step
-                async for step in async_composable_loop(
-                    llm=AsyncMockLLMBackend([response], cycle=False), **options
+        with MCPToolAdapter("fake-mcp") as adapter:
+            options = {
+                "tools": tools_from(adapter.tools(), include_done=True, validate=validate),
+                "task": {"goal": "Check synthetic argument authorization."},
+                "config": LoopConfig(max_steps=1, use_native_tools=native),
+                "hooks": [PermissionHook(engine)],
+            }
+            if mode == "async":
+                steps = [
+                    step
+                    async for step in async_composable_loop(
+                        llm=AsyncMockLLMBackend([response], cycle=False), **options
+                    )
+                ]
+            else:
+                steps = list(
+                    composable_loop(llm=MockLLMBackend([response], cycle=False), **options)
                 )
-            ]
-        else:
-            steps = list(composable_loop(llm=MockLLMBackend([response], cycle=False), **options))
 
         assert seen and all(arguments == targets for arguments in seen)
         if restricted:
-            assert sent == []
+            assert proc.calls == []
             assert "Permission denied" in steps[0].tool_result.error
         else:
             assert steps[0].tool_result.error is None
-            assert sent == [{"name": "read_items", "arguments": {"targets": targets}}]
+            assert proc.calls == [
+                ("tools/call", {"name": "read_items", "arguments": {"targets": targets}})
+            ]
 
     @pytest.mark.parametrize("clone", [False, True])
     def test_discovered_schema_keeps_constraints_and_structured_repair(self, monkeypatch, clone):
@@ -261,30 +380,26 @@ class TestMCPToolAdapter:
             "required": ["mode", "rows"],
             "additionalProperties": False,
         }
-        adapter = MCPToolAdapter("echo test")
-        adapter._started = True
-        adapter._tool_schemas = [{"name": "query", "inputSchema": input_schema}]
-        sent = []
-        monkeypatch.setattr(
-            adapter,
-            "_send_request",
-            lambda method, params: sent.append((method, params)) or {"content": []},
+        proc = _install_fake_mcp_server(
+            monkeypatch, [{"name": "query", "inputSchema": input_schema}]
         )
         registry = BaseToolRegistry()
-        adapter.register_all(registry)
+        with MCPToolAdapter("fake-mcp") as adapter:
+            adapter.register_all(registry)
 
-        if clone:
-            from looplet.subagent import clone_tools_excluding
+            if clone:
+                from looplet.subagent import clone_tools_excluding
 
-            registry = clone_tools_excluding(registry, [])
+                registry = clone_tools_excluding(registry, [])
 
-        assert registry.tool_schemas()[0]["input_schema"] == input_schema
-        assert registry.introspect()["tools"][0]["parameters"] == input_schema
-        assert registry.tool_specs["query"].required_parameters() == ["mode", "rows"]
-        assert (
-            registry.dispatch(ToolCall("query", {"mode": "safe", "rows": "[1, 2]"})).error is None
-        )
-        assert sent == [
+            assert registry.tool_schemas()[0]["input_schema"] == input_schema
+            assert registry.introspect()["tools"][0]["parameters"] == input_schema
+            assert registry.tool_specs["query"].required_parameters() == ["mode", "rows"]
+            assert (
+                registry.dispatch(ToolCall("query", {"mode": "safe", "rows": "[1, 2]"})).error
+                is None
+            )
+        assert proc.calls == [
             ("tools/call", {"name": "query", "arguments": {"mode": "safe", "rows": [1, 2]}})
         ]
 
@@ -295,70 +410,66 @@ class TestMCPToolAdapter:
     def test_nullable_structured_schema_keeps_repair(self, monkeypatch, type_name, value, expected):
         from looplet import ToolCall
 
-        adapter = MCPToolAdapter("echo test")
-        adapter._started = True
-        adapter._tool_schemas = [
-            {
-                "name": "echo",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {"value": {"type": type_name}},
-                    "required": ["value"],
-                },
-            }
-        ]
-        sent = []
-        monkeypatch.setattr(
-            adapter, "_send_request", lambda method, params: sent.append(params) or {"content": []}
+        proc = _install_fake_mcp_server(
+            monkeypatch,
+            [
+                {
+                    "name": "echo",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"value": {"type": type_name}},
+                        "required": ["value"],
+                    },
+                }
+            ],
         )
-        spec = adapter.tools()[0]
-
-        assert spec.to_json_schema()["properties"]["value"]["type"] == type_name
-        registry = BaseToolRegistry()
-        registry.register(spec)
-        assert registry.dispatch(ToolCall("echo", {"value": value})).error is None
-        assert sent[0]["arguments"]["value"] == expected
+        with MCPToolAdapter("fake-mcp") as adapter:
+            spec = adapter.tools()[0]
+            assert spec.to_json_schema()["properties"]["value"]["type"] == type_name
+            registry = BaseToolRegistry()
+            registry.register(spec)
+            assert registry.dispatch(ToolCall("echo", {"value": value})).error is None
+        assert proc.calls[0][1]["arguments"]["value"] == expected
 
     def test_prepared_call_is_not_repaired_again_after_hooks_change_arguments(self, monkeypatch):
         from looplet import ToolCall
 
-        adapter = MCPToolAdapter("synthetic server never started")
-        adapter._started = True
-        adapter._tool_schemas = [
-            {
-                "name": "read_items",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {"targets": {"type": "array"}},
-                },
-            }
-        ]
-        sent = []
-        monkeypatch.setattr(
-            adapter, "_send_request", lambda method, params: sent.append(params) or {"content": []}
+        proc = _install_fake_mcp_server(
+            monkeypatch,
+            [
+                {
+                    "name": "read_items",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"targets": {"type": "array"}},
+                    },
+                }
+            ],
         )
         registry = BaseToolRegistry()
-        adapter.register_all(registry)
-        call = ToolCall("read_items", {"targets": '["allowed"]'})
-        registry.prepare_call(call)
-        assert call.args == {"targets": ["allowed"]}
-        call.args = {"targets": '["restricted"]'}
+        with MCPToolAdapter("fake-mcp") as adapter:
+            adapter.register_all(registry)
+            call = ToolCall("read_items", {"targets": '["allowed"]'})
+            registry.prepare_call(call)
+            assert call.args == {"targets": ["allowed"]}
+            call.args = {"targets": '["restricted"]'}
 
-        result = registry.dispatch(call)
+            result = registry.dispatch(call)
 
         assert "prepared before dispatch" in result.error
-        assert sent == []
+        assert proc.calls == []
 
-    def test_legacy_optional_type_marker_is_normalized_without_mutating_server_schema(self):
-        adapter = MCPToolAdapter("echo test")
-        adapter._started = True
+    def test_legacy_optional_type_marker_is_normalized_without_mutating_server_schema(
+        self, monkeypatch
+    ):
         original = {
             "type": "object",
             "properties": {"items": {"type": "(optional) array"}},
             "required": ["items"],
         }
-        adapter._tool_schemas = [{"name": "echo", "inputSchema": original}]
-        spec = adapter.tools()[0]
+        _install_fake_mcp_server(monkeypatch, [{"name": "echo", "inputSchema": original}])
+        with MCPToolAdapter("fake-mcp") as adapter:
+            spec = adapter.tools()[0]
 
         assert spec.to_json_schema()["properties"]["items"]["type"] == "array"
         assert spec.required_parameters() == []
@@ -373,15 +484,12 @@ class TestMCPToolAdapter:
         adapter._write_message({})
 
     def test_envelope_is_added_to_wire_request_params(self, monkeypatch):
-        adapter = MCPToolAdapter("echo test", run_envelope=RunEnvelope(run_id="run-1"))
-        sent = []
-        monkeypatch.setattr(
-            adapter, "_send_and_receive", lambda message: sent.append(message) or {}
-        )
+        proc = _install_fake_mcp_server(monkeypatch, [])
+        with MCPToolAdapter("fake-mcp", run_envelope=RunEnvelope(run_id="run-1")):
+            pass
 
-        adapter._send_request("tools/list", {})
-
-        assert sent[0]["params"]["run_envelope"] == {"run_id": "run-1"}
+        list_reqs = [req for req in proc.requests if req.get("method") == "tools/list"]
+        assert list_reqs and list_reqs[0]["params"]["run_envelope"] == {"run_id": "run-1"}
 
     def test_json_rpc_error_response_is_a_tool_failure(self, caplog):
         adapter = MCPToolAdapter("echo test")
@@ -393,19 +501,15 @@ class TestMCPToolAdapter:
             adapter._read_message()
         assert "MCP error" in caplog.text
 
-    def test_discovered_tools_preserve_legacy_undeclared_authority_by_default(self):
-        adapter = MCPToolAdapter("echo test")
-        adapter._started = True
-        adapter._tool_schemas = [{"name": "echo", "inputSchema": {"type": "object"}}]
+    def test_discovered_tools_preserve_legacy_undeclared_authority_by_default(self, monkeypatch):
+        _install_fake_mcp_server(monkeypatch, [{"name": "echo", "inputSchema": {"type": "object"}}])
+        with MCPToolAdapter("fake-mcp") as adapter:
+            assert adapter.tools()[0].capabilities == []
 
-        assert adapter.tools()[0].capabilities == []
-
-    def test_custom_capabilities_are_attached_to_discovered_tools(self):
-        adapter = MCPToolAdapter("echo test", capabilities=["workspace.read"])
-        adapter._started = True
-        adapter._tool_schemas = [{"name": "read", "inputSchema": {"type": "object"}}]
-
-        assert adapter.tools()[0].capabilities == ["workspace.read"]
+    def test_custom_capabilities_are_attached_to_discovered_tools(self, monkeypatch):
+        _install_fake_mcp_server(monkeypatch, [{"name": "read", "inputSchema": {"type": "object"}}])
+        with MCPToolAdapter("fake-mcp", capabilities=["workspace.read"]) as adapter:
+            assert adapter.tools()[0].capabilities == ["workspace.read"]
 
     def test_missing_result_or_error_is_rejected(self):
         adapter = MCPToolAdapter("echo test")
@@ -779,31 +883,36 @@ class TestMCPToolAdapter:
         ],
     )
     def test_executor_response_shapes(self, monkeypatch, response, expected):
-        adapter = MCPToolAdapter("echo test")
-        monkeypatch.setattr(adapter, "_send_request", lambda *_args, **_kwargs: response)
-
-        assert adapter._make_executor("echo")() == expected
+        _install_fake_mcp_server(
+            monkeypatch,
+            [{"name": "echo", "inputSchema": {"type": "object"}}],
+            call_handler=lambda _params: response,
+        )
+        with MCPToolAdapter("fake-mcp") as adapter:
+            assert adapter.tools()[0].execute() == expected
 
     def test_executor_no_response_is_a_tool_failure(self, monkeypatch):
-        adapter = MCPToolAdapter("echo test")
-        monkeypatch.setattr(adapter, "_send_request", lambda *_args, **_kwargs: None)
-
-        with pytest.raises(MCPToolError, match="returned no response"):
-            adapter._make_executor("echo")()
+        _install_fake_mcp_server(
+            monkeypatch,
+            [{"name": "echo", "inputSchema": {"type": "object"}}],
+            call_handler=lambda _params: None,
+        )
+        with MCPToolAdapter("fake-mcp") as adapter:
+            with pytest.raises(MCPToolError, match="returned no response"):
+                adapter.tools()[0].execute()
 
     def test_executor_is_error_is_a_tool_failure(self, monkeypatch):
-        adapter = MCPToolAdapter("echo test")
-        monkeypatch.setattr(
-            adapter,
-            "_send_request",
-            lambda *_args, **_kwargs: {
+        _install_fake_mcp_server(
+            monkeypatch,
+            [{"name": "echo", "inputSchema": {"type": "object"}}],
+            call_handler=lambda _params: {
                 "isError": True,
                 "content": [{"type": "text", "text": "permission denied"}],
             },
         )
-
-        with pytest.raises(MCPToolError, match="permission denied"):
-            adapter._make_executor("echo")()
+        with MCPToolAdapter("fake-mcp") as adapter:
+            with pytest.raises(MCPToolError, match="permission denied"):
+                adapter.tools()[0].execute()
 
     @pytest.mark.parametrize("value", ["", "not-json"])
     def test_coerce_structured_args_ignores_empty_or_invalid_json(self, value):

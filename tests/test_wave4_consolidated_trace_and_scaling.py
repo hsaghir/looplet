@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sys
+import threading
 import time
 import tracemalloc
 from pathlib import Path
@@ -596,10 +597,21 @@ class _SlowLedgerService(StateServiceBase):
     def __init__(self) -> None:
         super().__init__()
         self.items: list[int] = []
+        self._release = threading.Event()
+        self._finished = threading.Event()
+
+    def arm_block(self) -> None:
+        self._release.clear()
+        self._finished.clear()
+
+    def release_and_wait(self) -> None:
+        self._release.set()
+        assert self._finished.wait(timeout=2.0)
 
     def slow_append(self, value: int, delay_s: float = 0.15) -> int:
-        time.sleep(delay_s)
+        self._release.wait(timeout=2.0)
         self.items.append(value)
+        self._finished.set()
         return len(self.items)
 
     def snapshot(self) -> list[int]:
@@ -610,8 +622,6 @@ def test_state_service_timeout_retires_socket_reconnects_and_flags_effect_unknow
     tmp_path: Path,
 ) -> None:
     """Timed-out SSP RPC retires poisoned socket, marks effect_unknown, and reconnects cleanly."""
-    import threading
-
     sock_path = str(tmp_path / "ssp.sock")
     svc = _SlowLedgerService()
     srv_thread = threading.Thread(target=svc.serve, args=(sock_path,), daemon=True)
@@ -623,13 +633,14 @@ def test_state_service_timeout_retires_socket_reconnects_and_flags_effect_unknow
                 client.slow_append(42, delay_s=0.18)
             assert exc_info.value.effect_unknown is True
 
-            # Wait for server-side mutation to finish; next call MUST reconnect cleanly
-            # without "response id mismatch: expected 3, got 2"!
-            time.sleep(0.22)
+            # Let server-side mutation finish cleanly; next call MUST reconnect
+            # without "response id mismatch: expected 3, got 2".
+            svc.release_and_wait()
             client._rpc_timeout = 2.0
             assert client.snapshot() == [42]
 
             # Also verify BaseToolRegistry propagates effect_unknown into ToolResult.metadata!
+            svc.arm_block()
             reg = BaseToolRegistry()
             reg.register(
                 ToolSpec(
@@ -643,7 +654,10 @@ def test_state_service_timeout_retires_socket_reconnects_and_flags_effect_unknow
                     ),
                 )
             )
-            tr = reg.dispatch(ToolCall(tool="mutate_remote", args={"val": 99}))
+            try:
+                tr = reg.dispatch(ToolCall(tool="mutate_remote", args={"val": 99}))
+            finally:
+                svc.release_and_wait()
             assert tr.error_kind == ErrorKind.TIMEOUT
             assert tr.error_detail is not None
             assert tr.error_detail.context == {"effect_unknown": True}

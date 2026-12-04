@@ -603,15 +603,22 @@ def test_shared_stateless_backend_isolates_concurrent_conversations_and_guards_s
 
     active = 0
     peak_active = 0
+    calls_seen = 0
+    second_entered = threading.Event()
     lock = threading.Lock()
 
     def create_completion(**kwargs):
-        nonlocal active, peak_active
+        nonlocal active, peak_active, calls_seen
         with lock:
             active += 1
             peak_active = max(peak_active, active)
+            call_index = calls_seen
+            calls_seen += 1
+            if call_index == 1:
+                second_entered.set()
         try:
-            time.sleep(0.015)
+            if call_index == 0:
+                second_entered.wait(timeout=1.0)
             msgs = kwargs["messages"]
             # Find which TOK_i belongs to this conversation's initial user message
             user_texts = [

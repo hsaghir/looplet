@@ -112,8 +112,9 @@ def _make_registry_with_done() -> Any:
 
 def test_full_loop_with_all_capabilities():
     """Run a 3-step mock loop with all capabilities active simultaneously."""
+    from looplet.budget import ContextBudget, ThresholdCompactHook
     from looplet.checkpoint import Checkpoint, FileCheckpointStore
-    from looplet.context import ContextPressureHook
+    from looplet.compact import DefaultCompactService
     from looplet.loop import LoopConfig, composable_loop
     from looplet.streaming import CallbackEmitter, LoopEndEvent, LoopStartEvent, StreamingHook
     from looplet.telemetry import MetricsCollector, Tracer
@@ -171,12 +172,17 @@ def test_full_loop_with_all_capabilities():
                 saved_checkpoints.append(step_num)
 
         hooks = [
-            ContextPressureHook(llm=None),
+            ThresholdCompactHook(ContextBudget()),
             InstrumentHook(),
             StreamingHook(emitter),
             SimpleCheckpointHook(),
         ]
-        config = LoopConfig(max_steps=10, done_tool="done", use_native_tools=False)
+        config = LoopConfig(
+            max_steps=10,
+            done_tool="done",
+            use_native_tools=False,
+            compact_service=DefaultCompactService(use_llm_summary=False),
+        )
 
         steps = list(
             composable_loop(

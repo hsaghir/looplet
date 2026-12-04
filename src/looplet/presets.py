@@ -1228,15 +1228,7 @@ def coding_agent_preset(
     hooks: list[Any] = []
     if require_tests:
         hooks.append(_CodingGuardrailHook())
-    hooks.append(
-        ThresholdCompactHook(
-            ContextBudget(
-                context_window=context_window,
-                warning_at=int(context_window * 0.6),
-                error_at=int(context_window * 0.8),
-            )
-        )
-    )
+    hooks.append(ThresholdCompactHook(ContextBudget.for_window(context_window)))
 
     config = LoopConfig(
         max_steps=max_steps,
@@ -1300,13 +1292,7 @@ def research_agent_preset(
     tools = _build_research_tools(workspace)
 
     hooks: list[Any] = [
-        ThresholdCompactHook(
-            ContextBudget(
-                context_window=context_window,
-                warning_at=int(context_window * 0.6),
-                error_at=int(context_window * 0.8),
-            )
-        ),
+        ThresholdCompactHook(ContextBudget.for_window(context_window)),
     ]
 
     config = LoopConfig(

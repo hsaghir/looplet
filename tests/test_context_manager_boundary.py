@@ -1,80 +1,120 @@
-"""Integration tests: ContextPressureHook emits compaction boundaries."""
+"""Integration tests: CompactService + ThresholdCompactHook emit compaction boundaries."""
 
 from __future__ import annotations
 
-from looplet.context import ContextPressureHook
-from looplet.conversation import Conversation
-from looplet.history import HistoryRecorder
+from looplet import (
+    ContextBudget,
+    DefaultCompactService,
+    LifecycleEvent,
+    ThresholdCompactHook,
+    run_compact,
+)
+from looplet.conversation import Conversation, Message, MessageRole
 from looplet.session import SessionLog
-from looplet.types import DefaultState, Step, ToolCall, ToolResult
+from looplet.types import DefaultState, ToolCall, ToolResult
 
 
-def _mk_state_with_huge_log(n_steps: int = 3) -> DefaultState:
+def _populate_history(n_steps: int = 5) -> tuple[DefaultState, SessionLog, Conversation]:
     state = DefaultState()
+    log = SessionLog()
+    conv = Conversation()
+    conv.append(Message(role=MessageRole.USER, content="Investigate the logs."))
     for i in range(1, n_steps + 1):
-        state.steps.append(
-            Step(
-                number=i,
-                tool_call=ToolCall(tool="t", args={}, reasoning="r" * 50),
-                tool_result=ToolResult(
-                    tool="t",
-                    args_summary="",
-                    # Huge payload so blocking threshold trips
-                    data={"rows": [{"x": i}] * 2000, "blob": "A" * 200_000},
-                    result_key=f"k{i}",
-                ),
+        tc = ToolCall(tool="read", args={"step": i}, reasoning="r" * 40, call_id=f"c{i}")
+        tr = ToolResult(
+            tool="read",
+            args_summary=f"step={i}",
+            data={"rows": [{"x": i}] * 50, "blob": "A" * 2_000},
+            result_key=f"k{i}",
+            call_id=f"c{i}",
+        )
+        conv.append(
+            Message(
+                role=MessageRole.ASSISTANT, content="", tool_call=tc, metadata={"step_number": i}
             )
         )
-    return state
-
-
-class TestContextManagerEmitsBoundary:
-    def test_emergency_compact_records_boundary(self):
-        conv = Conversation()
-        log = SessionLog()
+        conv.append(
+            Message(
+                role=MessageRole.TOOL,
+                content="A" * 2_000,
+                tool_result=tr,
+                metadata={"step_number": i, "tool_call_id": f"c{i}"},
+            )
+        )
         log.record(
-            step=1,
+            step=i,
             theory="t",
-            tool="noop",
-            reasoning="r",
-            entities=["e"],
-            findings=[],
+            tool="read",
+            reasoning="r" * 40,
+            entities=[f"e{i}"],
+            findings=[f"f{i}"],
             highlights=[],
-            recall_key="k",
+            recall_key=f"k{i}",
         )
-        state = _mk_state_with_huge_log(3)
+    return state, log, conv
 
-        recorder = HistoryRecorder(state=state, session_log=log, conversation=conv)
-        hook = ContextPressureHook(
-            llm=None,
-            # Small context window so huge state blows past blocking
-            context_window=1_000,
-            compact_buffer=100,
-            warning_buffer=200,
-            blocking_buffer=50,
-            recorder=recorder,
+
+class TestCompactServiceBoundary:
+    def test_proactive_compact_records_boundary_and_preserves_across_recompact(self):
+        state, log, conv = _populate_history(5)
+        hook = ThresholdCompactHook(
+            ContextBudget(context_window=1_000, warning_at=200, error_at=400, compact_buffer=50)
         )
-        msg = hook.pre_prompt(state=state, session_log=log, context=None, step_num=4)
-        # Emergency message returned
-        assert msg is not None and "CONTEXT LIMIT" in msg
-        # Boundary was emitted on the conversation
+        assert hook.should_compact(state, log, conv, step_num=6) is True
+
+        seen_events: list[LifecycleEvent] = []
+
+        class Observer:
+            def on_event(self, payload):
+                seen_events.append(payload.event)
+
+        service = DefaultCompactService(
+            keep_recent=2, keep_recent_tool_results=1, use_llm_summary=False
+        )
+        outcome = run_compact(
+            service,
+            hooks=[Observer()],
+            state=state,
+            session_log=log,
+            llm=None,  # type: ignore[arg-type]
+            conversation=conv,
+            step_num=6,
+            reason="proactive",
+        )
+        assert outcome.compacted is True
+        assert seen_events == [LifecycleEvent.PRE_COMPACT, LifecycleEvent.POST_COMPACT]
         boundaries = conv.find_compaction_boundaries()
         assert len(boundaries) == 1
-        b = boundaries[0]
-        assert b.metadata["kind"] == "compaction_boundary"
-        assert b.metadata["dropped_step_range"] == (1, 3)
-        assert "Emergency compaction" in b.metadata["summary"]
+        assert boundaries[0].metadata["kind"] == "compaction_boundary"
+        assert boundaries[0].metadata["dropped_message_count"] > 0
 
-    def test_hook_without_recorder_does_not_raise(self):
-        state = _mk_state_with_huge_log(2)
-        log = SessionLog()
-        hook = ContextPressureHook(
-            llm=None,
-            context_window=1_000,
-            compact_buffer=100,
-            warning_buffer=200,
-            blocking_buffer=50,
-        )  # no recorder
-        # Should succeed silently
-        msg = hook.pre_prompt(state=state, session_log=log, context=None, step_num=3)
-        assert msg is not None
+        # A second compaction preserves earlier compaction boundaries.
+        for i in range(6, 10):
+            conv.append(Message(role=MessageRole.ASSISTANT, content=f"step {i}"))
+            conv.append(Message(role=MessageRole.TOOL, content="more output " * 20))
+            log.record(step=i, theory="t", tool="read", reasoning="r", entities=[], findings=[])
+        run_compact(
+            service,
+            hooks=[],
+            state=state,
+            session_log=log,
+            llm=None,  # type: ignore[arg-type]
+            conversation=conv,
+            step_num=10,
+            reason="proactive",
+        )
+        assert len(conv.find_compaction_boundaries()) == 2
+
+    def test_compact_service_without_conversation_does_not_raise(self):
+        state, log, _ = _populate_history(6)
+        outcome = run_compact(
+            DefaultCompactService(use_llm_summary=False),
+            hooks=[],
+            state=state,
+            session_log=log,
+            llm=None,  # type: ignore[arg-type]
+            conversation=None,
+            step_num=7,
+            reason="proactive",
+        )
+        assert outcome.compacted is True

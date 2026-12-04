@@ -126,6 +126,79 @@ class ContextBudget:
         """Hard ceiling: past this, prompt-too-long is imminent."""
         return self.context_window - self.compact_buffer
 
+    @classmethod
+    def for_window(
+        cls,
+        context_window: int,
+        *,
+        reserved_output_tokens: int = 0,
+        compact_buffer: int | None = None,
+    ) -> "ContextBudget":
+        """Build proportional budget tiers for ``context_window``.
+
+        Subtracts non-negative ``reserved_output_tokens`` (clamped to at least 4
+        tokens) and scales ``warning_at`` (60%), ``error_at`` (80%), and
+        ``compact_buffer`` (up to 13K, capped at 10% of the effective window).
+        """
+        if (
+            type(context_window) is bool
+            or not isinstance(context_window, int)
+            or context_window < 1
+        ):
+            raise ValueError("context_window must be a positive integer")
+        reserved = (
+            reserved_output_tokens
+            if isinstance(reserved_output_tokens, int)
+            and not isinstance(reserved_output_tokens, bool)
+            and reserved_output_tokens > 0
+            else 0
+        )
+        effective = max(4, context_window - reserved)
+        buffer = (
+            compact_buffer
+            if compact_buffer is not None
+            else min(13_000, max(0, (effective - 1) // 10))
+        )
+        return cls(
+            context_window=effective,
+            warning_at=int(effective * 0.6),
+            error_at=int(effective * 0.8),
+            compact_buffer=buffer,
+        )
+
+    @classmethod
+    def from_backend(
+        cls,
+        llm: Any = None,
+        *,
+        context_window: int | None = None,
+        default_window: int = 128_000,
+        compact_buffer: int | None = None,
+    ) -> "ContextBudget":
+        """Derive a :class:`ContextBudget` from a backend's declared window.
+
+        Precedence:
+        1. Explicit ``context_window`` kwarg wins.
+        2. Otherwise ``llm.context_window`` minus ``llm.reserved_output_tokens``
+           (when ``llm.context_window`` is a positive int).
+        3. Otherwise ``default_window``.
+        """
+        if context_window is not None:
+            return cls.for_window(context_window, compact_buffer=compact_buffer)
+        backend_window = getattr(llm, "context_window", None)
+        if (
+            isinstance(backend_window, int)
+            and not isinstance(backend_window, bool)
+            and backend_window > 0
+        ):
+            reserved = getattr(llm, "reserved_output_tokens", 0)
+            return cls.for_window(
+                backend_window,
+                reserved_output_tokens=reserved,
+                compact_buffer=compact_buffer,
+            )
+        return cls.for_window(default_window, compact_buffer=compact_buffer)
+
     def classify(self, estimated_tokens: int) -> BudgetTier:
         """Return the tier for a given token estimate."""
         if estimated_tokens >= self.blocking_at:
@@ -233,6 +306,7 @@ class ThresholdCompactHook:
         budget: ContextBudget,
         *,
         fire_tier: Literal["warning", "error"] = "error",
+        emitter: Any | None = None,
     ) -> None:
         # Accept a dict form for workspace workspace round-trip - workspace
         # config.yaml stores constructor kwargs as primitives, so the
@@ -241,6 +315,8 @@ class ThresholdCompactHook:
             budget = ContextBudget(**budget)
         self.budget = budget
         self.fire_tier = fire_tier
+        self._emitter = emitter
+        self._last_pressure_level: str | None = None
         self._fired_at: list[int] = []
 
     @property
@@ -267,6 +343,34 @@ class ThresholdCompactHook:
         """Describe compaction settings without runtime firing history."""
         return self.to_config()
 
+    def _emit_pressure(self, tier: BudgetTier, estimated: int) -> None:
+        if self._emitter is None:
+            return
+        level = "compact" if tier == "error" else tier
+        if level == self._last_pressure_level:
+            return
+        self._last_pressure_level = level
+        from looplet.streaming import ContextPressureEvent  # noqa: PLC0415
+
+        threshold = {
+            "blocking": self.budget.blocking_at,
+            "compact": self.budget.error_at,
+            "warning": self.budget.warning_at,
+            "ok": 0,
+        }[level]
+        pct = (
+            (estimated / self.budget.context_window * 100.0) if self.budget.context_window else 0.0
+        )
+        self._emitter.emit(
+            ContextPressureEvent(
+                level=level,
+                estimated_tokens=estimated,
+                threshold=threshold,
+                context_window=self.budget.context_window,
+                percent_used=round(pct, 1),
+            )
+        )
+
     def should_compact(
         self,
         state: AgentState,
@@ -279,6 +383,7 @@ class ThresholdCompactHook:
             session_log=session_log,
             conversation=conversation,
         )
+        self._emit_pressure(tier, est)
         if (
             tier == "blocking"
             or (self.fire_tier == "warning" and tier in ("warning", "error"))

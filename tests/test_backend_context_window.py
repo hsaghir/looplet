@@ -1,32 +1,18 @@
-"""Tests for per-backend context window adaptation.
-
-Today, ``ContextPressureHook`` uses a static ``DEFAULT_CONTEXT_WINDOW =
-128_000``. Real models range from 8K (old GPT-3.5) to 2M (Gemini 1.5).
-Hard-coding a single value means:
-
-* On a Haiku-like 200K model, we never trigger compaction until the
-  session is ~60K over the ceiling - reactive-compact thrashes.
-* On an 8K model, we happily build prompts that will 413 every turn.
-
-Backends should be able to declare their effective window, optionally
-including the output-token reservation
-(``MAX_OUTPUT_TOKENS_FOR_SUMMARY = 20_000``). ``ContextPressureHook``
-picks the backend value up automatically unless the caller overrides.
+"""Tests for per-backend context window adaptation via :class:`ContextBudget`.
 
 Invariants:
 
-1. When a backend exposes ``context_window``, the hook uses it.
+1. When a backend exposes ``context_window``, ``ContextBudget.from_backend`` uses it.
 2. When a backend exposes both ``context_window`` and
    ``reserved_output_tokens``, the effective ceiling is
    ``context_window - reserved_output_tokens``.
-3. An explicit ``context_window`` kwarg on the hook overrides any
-   backend value (user intent wins).
-4. A backend lacking both attributes falls back to ``DEFAULT_CONTEXT_WINDOW``.
+3. An explicit ``context_window`` kwarg overrides any backend value.
+4. A backend lacking both attributes falls back to ``default_window`` (128K).
 """
 
 from __future__ import annotations
 
-from looplet.context import DEFAULT_CONTEXT_WINDOW, ContextPressureHook
+from looplet.budget import ContextBudget, ThresholdCompactHook
 
 
 class _BackendWithWindow:
@@ -44,39 +30,32 @@ class _PlainBackend:
 
 class TestBackendContextWindowAdaptation:
     def test_uses_backend_context_window(self):
-        backend = _BackendWithWindow()
-        hook = ContextPressureHook(llm=backend)
-        assert hook.context_window == 8_000
+        budget = ContextBudget.from_backend(_BackendWithWindow())
+        assert budget.context_window == 8_000
 
     def test_subtracts_reserved_output(self):
-        backend = _BackendWithReserved()
-        hook = ContextPressureHook(llm=backend)
-        assert hook.context_window == 180_000  # 200K - 20K
+        budget = ContextBudget.from_backend(_BackendWithReserved())
+        assert budget.context_window == 180_000  # 200K - 20K
 
     def test_plain_backend_falls_back_to_default(self):
-        hook = ContextPressureHook(llm=_PlainBackend())
-        assert hook.context_window == DEFAULT_CONTEXT_WINDOW
+        budget = ContextBudget.from_backend(_PlainBackend())
+        assert budget.context_window == 128_000
 
     def test_explicit_kwarg_wins_over_backend(self):
-        backend = _BackendWithWindow()  # says 8K
-        hook = ContextPressureHook(llm=backend, context_window=50_000)
-        assert hook.context_window == 50_000
+        budget = ContextBudget.from_backend(_BackendWithWindow(), context_window=50_000)
+        assert budget.context_window == 50_000
 
     def test_none_llm_uses_default(self):
-        hook = ContextPressureHook(llm=None)
-        assert hook.context_window == DEFAULT_CONTEXT_WINDOW
+        budget = ContextBudget.from_backend(None)
+        assert budget.context_window == 128_000
 
     def test_thresholds_recompute_against_effective_window(self):
-        """Buffers are applied to the resolved window, so compact/warning/
-        blocking thresholds shift automatically when the backend
-        advertises a small window."""
-        hook = ContextPressureHook(
-            llm=_BackendWithWindow(),
-            compact_buffer=2_000,
-            warning_buffer=3_000,
-            blocking_buffer=500,
-        )
-        # 8K - 2K = 6K compact threshold, etc.
-        assert hook._compact_threshold == 6_000
-        assert hook._warning_threshold == 5_000
-        assert hook._blocking_threshold == 7_500
+        """Proportional thresholds and custom buffers apply to the resolved window."""
+        proportional = ContextBudget.from_backend(_BackendWithWindow())
+        assert proportional.warning_at == 4_800
+        assert proportional.error_at == 6_400
+        assert proportional.blocking_at == 8_000 - (7_999 // 10)
+        custom = ContextBudget.from_backend(_BackendWithWindow(), compact_buffer=500)
+        assert custom.blocking_at == 7_500
+        hook = ThresholdCompactHook(proportional)
+        assert hook.budget is proportional

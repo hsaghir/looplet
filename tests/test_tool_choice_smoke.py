@@ -25,8 +25,8 @@ class TestToolChoice:
         assert llm._tool_choice == "required"
 
     def test_tool_choice_with_explicit_client(self):
-        from unittest.mock import MagicMock
+        from types import SimpleNamespace
 
-        client = MagicMock()
+        client = SimpleNamespace()
         llm = OpenAIBackend(client, model="gpt-4o", tool_choice="none")
         assert llm._tool_choice == "none"

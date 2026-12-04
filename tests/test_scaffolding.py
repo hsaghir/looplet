@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -62,28 +63,41 @@ def test_generic_generation_signatures_do_not_choose_sampling():
 def test_optional_helpers_leave_sampling_unset_unless_configured(helper, temperature):
     from looplet.native_tools import probe_native_tool_support, supports_native_tools
 
-    backend = MagicMock()
+    class _RecordingBackend:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+        def generate(self, *args: Any, **kwargs: Any) -> str:
+            self.calls.append(("generate", args, kwargs))
+            return "Refined evidence"
+
+        def generate_with_tools(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            self.calls.append(("generate_with_tools", args, kwargs))
+            return [{"type": "tool_use", "name": "test_probe", "input": {}}]
+
+    class _StubSessionLog:
+        def __init__(self) -> None:
+            self.entries = [SimpleNamespace(tool="__summary__", findings=["Original evidence"])]
+
+        def compact(self, *_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+    backend = _RecordingBackend()
     options = {} if temperature == "unset" else {"temperature": temperature}
     if helper == "session":
-        session_log = MagicMock()
-        session_log.compact.return_value = True
-        entry = MagicMock(tool="__summary__", findings=["Original evidence"])
-        session_log.entries = [entry]
-        backend.generate.return_value = "Refined evidence"
-        assert age_session_entries(session_log, llm=backend, **options) == "Refined evidence"
-        call = backend.generate.call_args
-        assert "analysis" not in call.args[0].lower()
+        assert age_session_entries(_StubSessionLog(), llm=backend, **options) == "Refined evidence"
+        method, args, kwargs = backend.calls[0]
+        assert method == "generate"
+        assert "analysis" not in args[0].lower()
     else:
-        backend.generate_with_tools.return_value = [
-            {"type": "tool_use", "name": "test_probe", "input": {}}
-        ]
         if helper == "native_probe":
             assert probe_native_tool_support(backend, **options).supported
         else:
             assert supports_native_tools(backend, **options)
-        call = backend.generate_with_tools.call_args
-    assert call.kwargs.get("temperature") == (None if temperature == "unset" else temperature)
-    assert len(backend.method_calls) == 1
+        method, _args, kwargs = backend.calls[0]
+        assert method == "generate_with_tools"
+    assert kwargs.get("temperature") == (None if temperature == "unset" else temperature)
+    assert len(backend.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -428,89 +442,65 @@ class TestLLMResult:
 
 class TestLlmCallWithRetry:
     def test_success_first_attempt(self) -> None:
-        llm = MagicMock()
-        llm.generate.return_value = "success"
+        llm = _FakeLLM(["success"])
         result = llm_call_with_retry(llm, "prompt")
         assert result.ok is True
         assert result.text == "success"
-        assert llm.generate.call_count == 1
-
-    def test_success_first_try_fake_llm(self) -> None:
-        llm = _FakeLLM(["response"])
-        result = llm_call_with_retry(llm, "prompt")
-        assert result.ok
-        assert result.text == "response"
         assert llm.call_count == 1
 
-    def test_retry_on_failure_then_success(self) -> None:
-        llm = MagicMock()
-        llm.generate.side_effect = [ValueError("fail"), "success"]
-        with patch("looplet.scaffolding.time.sleep"):
-            result = llm_call_with_retry(llm, "prompt", max_retries=1)
-        assert result.ok is True
-        assert llm.generate.call_count == 2
-
-    def test_retry_on_failure_then_succeed_monkeypatch(self, monkeypatch) -> None:
-        monkeypatch.setattr("time.sleep", lambda x: None)
+    def test_retry_on_failure_then_success(self, monkeypatch) -> None:
+        monkeypatch.setattr("looplet.scaffolding.time.sleep", lambda _x: None)
         call_count = 0
 
         class FlakyLLM:
-            def generate(self, prompt, *, max_tokens=2000, system_prompt="", temperature=0.2):
+            def generate(self, prompt, *, max_tokens=2000, system_prompt="", temperature=None):
                 nonlocal call_count
                 call_count += 1
                 if call_count < 2:
-                    raise RuntimeError("temporary failure")
-                return "recovered"
+                    raise ValueError("fail")
+                return "success"
 
-        result = llm_call_with_retry(FlakyLLM(), "prompt", max_retries=2)
-        assert result.ok
-        assert result.text == "recovered"
+        result = llm_call_with_retry(FlakyLLM(), "prompt", max_retries=1)
+        assert result.ok is True
+        assert result.text == "success"
+        assert call_count == 2
 
-    def test_exhausts_retries_returns_error(self) -> None:
-        llm = MagicMock()
-        llm.generate.side_effect = ValueError("always fails")
-        with patch("looplet.scaffolding.time.sleep"):
-            result = llm_call_with_retry(llm, "prompt", max_retries=2)
-        assert result.ok is False
-        assert result.error is not None
-        assert llm.generate.call_count == 3  # 1 initial + 2 retries
-
-    def test_all_retries_exhausted_fake(self, monkeypatch) -> None:
-        monkeypatch.setattr("time.sleep", lambda x: None)
+    def test_exhausts_retries_returns_error(self, monkeypatch) -> None:
+        monkeypatch.setattr("looplet.scaffolding.time.sleep", lambda _x: None)
         llm = _FakeLLM(fail_after=0)
         result = llm_call_with_retry(llm, "prompt", max_retries=2)
-        assert not result.ok
+        assert result.ok is False
         assert result.error is not None
+        assert llm.call_count == 3  # 1 initial + 2 retries
 
     def test_prompt_too_long_not_retried(self) -> None:
-        llm = MagicMock()
-        llm.generate.side_effect = Exception("prompt is too long")
-        result = llm_call_with_retry(llm, "prompt", max_retries=2)
-        assert result.ok is False
-        assert result.is_prompt_too_long is True
-        assert llm.generate.call_count == 1  # not retried
-
-    def test_no_retry_on_prompt_too_long_custom(self) -> None:
         call_count = 0
 
         class PromptTooLongLLM:
-            def generate(self, prompt, *, max_tokens=2000, system_prompt="", temperature=0.2):
+            def generate(self, prompt, *, max_tokens=2000, system_prompt="", temperature=None):
                 nonlocal call_count
                 call_count += 1
                 raise RuntimeError("prompt is too long")
 
-        result = llm_call_with_retry(PromptTooLongLLM(), "prompt", max_retries=3)
-        assert not result.ok
+        result = llm_call_with_retry(PromptTooLongLLM(), "prompt", max_retries=2)
+        assert result.ok is False
         assert result.is_prompt_too_long is True
-        assert call_count == 1, "must not retry on prompt-too-long"
+        assert call_count == 1  # not retried
 
     def test_passes_kwargs_to_generate(self) -> None:
-        llm = MagicMock()
-        llm.generate.return_value = "ok"
-        llm_call_with_retry(llm, "p", max_tokens=500, system_prompt="sys", temperature=0.5)
-        llm.generate.assert_called_once_with(
-            "p", max_tokens=500, system_prompt="sys", temperature=0.5
+        recorded: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+        class RecordingLLM:
+            def generate(self, *args: Any, **kwargs: Any) -> str:
+                recorded.append((args, kwargs))
+                return "ok"
+
+        llm_call_with_retry(
+            RecordingLLM(), "p", max_tokens=500, system_prompt="sys", temperature=0.5
         )
+        assert recorded == [
+            (("p",), {"max_tokens": 500, "system_prompt": "sys", "temperature": 0.5})
+        ]
 
 
 # ── build_parse_recovery_prompt ────────────────────────────────────
@@ -645,19 +635,26 @@ class TestCompressSessionLog:
         assert result is None
 
     def test_session_log_compact_not_needed_returns_none(self) -> None:
-        mock_log = MagicMock()
-        mock_log.compact.return_value = False
-        result = age_session_entries(mock_log)
+        class _NoCompactLog:
+            entries: list[Any] = []
+
+            def compact(self, *_args: Any, **_kwargs: Any) -> bool:
+                return False
+
+        result = age_session_entries(_NoCompactLog())
         assert result is None
 
     def test_session_log_compact_returns_summary(self) -> None:
-        mock_log = MagicMock()
-        mock_log.compact.return_value = True
-        summary_entry = MagicMock()
-        summary_entry.tool = "__summary__"
-        summary_entry.findings = ["finding 1", "finding 2"]
-        mock_log.entries = [summary_entry]
-        result = age_session_entries(mock_log)
+        class _CompactedLog:
+            def __init__(self) -> None:
+                self.entries = [
+                    SimpleNamespace(tool="__summary__", findings=["finding 1", "finding 2"])
+                ]
+
+            def compact(self, *_args: Any, **_kwargs: Any) -> bool:
+                return True
+
+        result = age_session_entries(_CompactedLog())
         assert result is not None
         assert "finding 1" in result
 

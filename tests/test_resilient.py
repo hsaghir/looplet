@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import time
+import threading
 
 import pytest
 
@@ -259,9 +259,11 @@ class TestRetryBehavior:
 
 class TestTimeoutBehavior:
     def test_timeout_raises(self) -> None:
+        release = threading.Event()
+
         class SlowBackend:
             def generate(self, prompt, **_kw):
-                time.sleep(1.0)
+                release.wait(timeout=2.0)
                 return "too late"
 
         llm = ResilientBackend(
@@ -270,18 +272,22 @@ class TestTimeoutBehavior:
             timeout_s=0.05,
             sleep=lambda _s: None,
         )
-        with pytest.raises(RetryExhausted) as excinfo:
-            llm.generate("p")
-        assert isinstance(excinfo.value.attempts[0], TimeoutError)
+        try:
+            with pytest.raises(RetryExhausted) as excinfo:
+                llm.generate("p")
+            assert isinstance(excinfo.value.attempts[0], TimeoutError)
+        finally:
+            release.set()
 
     def test_timeout_retries(self) -> None:
         state = {"slow_calls": 0}
+        release = threading.Event()
 
         class HalfSlow:
             def generate(self, prompt, **_kw):
                 state["slow_calls"] += 1
                 if state["slow_calls"] == 1:
-                    time.sleep(0.5)
+                    release.wait(timeout=2.0)
                 return "ok"
 
         llm = ResilientBackend(
@@ -291,15 +297,19 @@ class TestTimeoutBehavior:
             sleep=lambda _s: None,
             retry_on=lambda exc: isinstance(exc, TimeoutError),
         )
-        assert llm.generate("p") == "ok"
+        try:
+            assert llm.generate("p") == "ok"
+        finally:
+            release.set()
 
     def test_local_timeout_is_not_retried_by_default(self) -> None:
         state = {"calls": 0}
+        release = threading.Event()
 
         class SlowBackend:
             def generate(self, prompt, **_kw):
                 state["calls"] += 1
-                time.sleep(0.2)
+                release.wait(timeout=2.0)
                 return "too late"
 
         llm = ResilientBackend(
@@ -308,9 +318,12 @@ class TestTimeoutBehavior:
             timeout_s=0.01,
             sleep=lambda _s: None,
         )
-        with pytest.raises(RetryExhausted):
-            llm.generate("p")
-        assert state["calls"] == 1
+        try:
+            with pytest.raises(RetryExhausted):
+                llm.generate("p")
+            assert state["calls"] == 1
+        finally:
+            release.set()
 
 
 class TestGenerateWithTools:

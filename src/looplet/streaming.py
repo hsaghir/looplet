@@ -236,16 +236,17 @@ class ContextPressureEvent(Event):
     """Emitted when the estimated context usage crosses a tier threshold.
 
     ``level`` is one of ``"ok"``, ``"warning"``, ``"compact"``,
-    ``"blocking"`` - matching ``ContextPressureHook``'s 4-tier budget.
+    ``"blocking"`` - matching :class:`~looplet.budget.ThresholdCompactHook`
+    and :class:`~looplet.budget.ContextBudget`.
 
     Consumers typically:
 
     * ``ok`` - clear any "context almost full" UI indicator.
     * ``warning`` - display a soft notice to the user.
-    * ``compact`` - the loop will compact automatically; a debug UI can
+    * ``compact`` - proactive compaction will run; a debug UI can
       surface the action.
-    * ``blocking`` - emergency compaction was forced; expect to see a
-      ``compaction_boundary`` message shortly after.
+    * ``blocking`` - context reached the blocking buffer; compaction
+      fires and a ``compaction_boundary`` message records what was dropped.
     """
 
     level: str = "ok"

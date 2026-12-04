@@ -127,7 +127,6 @@ ALLOWED_LOOPLET_DEPS = frozenset(
 FORBIDDEN_LOOPLET_DEPS = frozenset(
     {
         "looplet.async_loop",  # async loop body (runtime)
-        "looplet.context",  # session-entry trimming (runtime helper)
         "looplet.recovery",  # recovery registry internals
         "looplet.recovery_strategies",  # recovery internals
         "looplet.scaffolding",  # LLM-call retry / truncation (runtime)

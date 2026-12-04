@@ -58,7 +58,6 @@ SPEC_FORBIDDEN_TOP_LEVEL_IMPORTS: frozenset[str] = frozenset(
         "cache",
         "telemetry",
         "streaming",
-        "context",
         "context_budget",
         "limits",
         "stagnation",

@@ -526,10 +526,10 @@ class PermissionHook:
             f"looplet_perm_tools_{id(self)}", default=None
         )
         self._approved_by_key: OrderedDict[
-            Any, tuple[ToolCall, tuple[int, str, str, dict[str, Any], tuple[Any, ...]]]
+            Any, tuple[ToolCall, tuple[int, str, str, int | None, dict[str, Any], tuple[Any, ...]]]
         ] = OrderedDict()
         self._approved_var: ContextVar[
-            tuple[int, str, str, dict[str, Any], tuple[Any, ...]] | None
+            tuple[int, str, str, int | None, dict[str, Any], tuple[Any, ...]] | None
         ] = ContextVar(f"looplet_perm_approved_{id(self)}", default=None)
 
     @property
@@ -544,12 +544,12 @@ class PermissionHook:
         self._bound_tools_var.set(value)
 
     @property
-    def _approved(self) -> tuple[int, str, str, dict[str, Any], tuple[Any, ...]] | None:
+    def _approved(self) -> tuple[int, str, str, int | None, dict[str, Any], tuple[Any, ...]] | None:
         return self._approved_var.get()
 
     @_approved.setter
     def _approved(
-        self, value: tuple[int, str, str, dict[str, Any], tuple[Any, ...]] | None
+        self, value: tuple[int, str, str, int | None, dict[str, Any], tuple[Any, ...]] | None
     ) -> None:
         self._approved_var.set(value)
 
@@ -641,10 +641,12 @@ class PermissionHook:
         )
         if outcome.allowed:
             if outcome.rule is not None and outcome.rule.decision == PermissionDecision.ASK:
+                spec_id = id(tools.get(payload.tool_call.tool)) if tools is not None else None
                 stamp = (
                     id(payload.tool_call),
                     payload.tool_call.call_id,
                     payload.tool_call.tool,
+                    spec_id,
                     deepcopy(payload.tool_call.args),
                     self.engine._policy_snapshot(),
                 )
@@ -677,13 +679,16 @@ class PermissionHook:
         self._approved = None
         if approved is None:
             approved = ctx_approved
+        tools = self._resolve_tools(state)
         if approved is not None:
+            spec_id = id(tools.get(tool_call.tool)) if tools is not None else None
             if _same_action_value(
                 approved,
                 (
                     id(tool_call),
                     tool_call.call_id,
                     tool_call.tool,
+                    spec_id,
                     tool_call.args,
                     self.engine._policy_snapshot(),
                 ),
@@ -691,5 +696,5 @@ class PermissionHook:
                 return True
             self.engine._record_denial(tool_call, None, "Approved action or policy changed")
             return False
-        outcome = self.engine.evaluate(tool_call, tools=self._resolve_tools(state))
+        outcome = self.engine.evaluate(tool_call, tools=tools)
         return not outcome.denied

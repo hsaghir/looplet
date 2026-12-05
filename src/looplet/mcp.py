@@ -168,6 +168,7 @@ class MCPToolAdapter:
         self._proc: subprocess.Popen | None = None
         self._request_id = 0
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._reader_lock = threading.Lock()
         self._reader_threads: set[threading.Thread] = set()
         self._stderr_chunks: list[bytes] = []
@@ -261,18 +262,19 @@ class MCPToolAdapter:
 
     def close(self) -> None:
         """Shut down the MCP server subprocess."""
-        proc = self._proc
-        self._proc = None
-        self._started = False
-        self._tools_dirty = False
-        self._stdout_reader_active = False
-        with self._stdout_cond:
-            self._stdout_lines.clear()
-            self._stdout_eof = True
-            self._stdout_error = None
-            self._stdout_cond.notify_all()
-        self._pending_messages.clear()
-        self._tool_schemas.clear()
+        with self._lifecycle_lock:
+            proc = self._proc
+            self._proc = None
+            self._started = False
+            self._tools_dirty = False
+            self._stdout_reader_active = False
+            with self._stdout_cond:
+                self._stdout_lines.clear()
+                self._stdout_eof = True
+                self._stdout_error = None
+                self._stdout_cond.notify_all()
+            self._pending_messages.clear()
+            self._tool_schemas.clear()
         if proc is not None:
             wait_timeout = min(5.0, max(0.1, self._timeout))
             self._stop_process_tree(proc, wait_timeout=wait_timeout)
@@ -296,8 +298,12 @@ class MCPToolAdapter:
     # ── Internals ────────────────────────────────────────────────
 
     def _ensure_started(self) -> None:
-        if self._started:
-            return
+        with self._lifecycle_lock:
+            if self._started:
+                return
+            self._ensure_started_locked()
+
+    def _ensure_started_locked(self) -> None:
         process_options: dict[str, Any] = {}
         if os.name == "posix":
             process_options["start_new_session"] = True
@@ -348,8 +354,16 @@ class MCPToolAdapter:
                                 self._stderr_bytes -= len(dropped)
                 except (OSError, ValueError):
                     pass
+                finally:
+                    with self._reader_lock:
+                        self._reader_threads.discard(threading.current_thread())
 
-            threading.Thread(target=_drain_stderr, daemon=True, name="looplet-mcp-stderr").start()
+            stderr_thread = threading.Thread(
+                target=_drain_stderr, daemon=True, name="looplet-mcp-stderr"
+            )
+            with self._reader_lock:
+                self._reader_threads.add(stderr_thread)
+            stderr_thread.start()
         if self._proc.stdout is not None and callable(getattr(self._proc.stdout, "readline", None)):
             stdout_pipe = self._proc.stdout
             max_bytes = self._max_message_bytes

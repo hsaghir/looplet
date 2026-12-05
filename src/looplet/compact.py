@@ -485,6 +485,7 @@ async def run_compact_async(
         outcome = await asyncio.shield(compact_task)
     except asyncio.CancelledError:
         await compact_task
+        _mark_provider_compaction(state, conversation, before_projection)
         raise
     post = await emit_event_async(
         hooks,

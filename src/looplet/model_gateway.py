@@ -212,6 +212,18 @@ class ModelGatewayServer:
         finally:
             srv.close()
             self._srv = None
+            with self._connections_lock:
+                connections = list(self._connections)
+                self._connections.clear()
+            for conn in connections:
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    conn.close()
+                except OSError:
+                    pass
             if os.path.exists(socket_path):
                 try:
                     os.unlink(socket_path)
@@ -453,14 +465,26 @@ class ModelGatewayClient:
                 elif effective_timeout is not None:
                     self._sock.settimeout(old_timeout)
             if line is None:
+                close_fn = getattr(self, "close", None)
+                if callable(close_fn):
+                    close_fn()
                 raise ModelGatewayError("model gateway closed the connection")
             try:
                 parsed = json.loads(line)
             except json.JSONDecodeError as exc:  # pragma: no cover - defensive
+                close_fn = getattr(self, "close", None)
+                if callable(close_fn):
+                    close_fn()
                 raise ModelGatewayError(f"model gateway emitted non-JSON: {line!r}") from exc
             if not isinstance(parsed, dict):  # pragma: no cover - defensive
+                close_fn = getattr(self, "close", None)
+                if callable(close_fn):
+                    close_fn()
                 raise ModelGatewayError("malformed model-gateway response")
             if parsed.get("id") != rid:
+                close_fn = getattr(self, "close", None)
+                if callable(close_fn):
+                    close_fn()
                 raise ModelGatewayError(
                     f"model gateway response id mismatch: expected {rid}, got {parsed.get('id')}"
                 )
@@ -494,10 +518,12 @@ class ModelGatewayClient:
         self._run_envelope = envelope
 
     def close(self) -> None:
-        try:
-            self._sock.close()
-        except OSError:  # pragma: no cover - best effort
-            pass
+        sock_close = getattr(self._sock, "close", None)
+        if callable(sock_close):
+            try:
+                sock_close()
+            except OSError:  # pragma: no cover - best effort
+                pass
 
 
 # ── launcher / handle ─────────────────────────────────────────
@@ -604,6 +630,7 @@ class ModelGatewayHandle:
         self.server.set_run_envelope(envelope)
 
     def close(self) -> None:
+        self.server._loop_context = None
         self.server.stop()
         try:
             self._thread.join(timeout=2.0)

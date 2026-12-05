@@ -1313,10 +1313,11 @@ class BaseToolRegistry:
         """Apply the selected tool's preparation before policy decisions."""
         spec = self._tools.get(call.tool)
         if spec is not None and type(spec).prepare_args is not ToolSpec.prepare_args:
-            if call.metadata.get("_looplet_prepared_args") == call.tool:
+            stamp = (call.tool, id(spec))
+            if call.metadata.get("_looplet_prepared_args") == stamp:
                 return
             call.args = spec.prepare_args(call.args)
-            call.metadata["_looplet_prepared_args"] = call.tool
+            call.metadata["_looplet_prepared_args"] = stamp
 
     def _prepare_dispatch(
         self,
@@ -2154,9 +2155,10 @@ class BaseToolRegistry:
         Consecutive concurrent-safe tools are merged into one batch.
         Non-concurrent tools each get their own single-item batch.
         """
+        tools_snapshot = dict(self._tools)
         batches: list[dict[str, Any]] = []
         for call in calls:
-            spec = self._tools.get(call.tool)
+            spec = tools_snapshot.get(call.tool)
             is_safe = spec.is_concurrent_safe(call.args) if spec else False
             if batches and batches[-1]["concurrent"] == is_safe and is_safe:
                 batches[-1]["calls"].append(call)

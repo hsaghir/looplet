@@ -286,7 +286,7 @@ class Checkpoint:
     @property
     def is_terminal(self) -> bool:
         """Whether this checkpoint is an authoritative terminal snapshot."""
-        return self.run_status in {"completed", "failed", "cancelled"} or (
+        return self.run_status in {"completed", "stopped", "failed", "cancelled"} or (
             self.run_phase == "terminal" or self.termination_reason is not None
         )
 
@@ -799,7 +799,9 @@ class FileCheckpointStore:
             from looplet.assistant_turns import TURN_STATE_KEY
 
             terminal = self._read(terminal_path)
-            return terminal if TURN_STATE_KEY in terminal.metadata else None
+            if TURN_STATE_KEY in terminal.metadata or terminal.metadata.get("pending_calls"):
+                return terminal
+            return None
         return self._read(best_path) if best_path is not None else None
 
 

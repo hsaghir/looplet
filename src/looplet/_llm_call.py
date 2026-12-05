@@ -125,10 +125,24 @@ def run_llm_call_machine(
     last_error: Exception | None = None
     native_attempted = False
     recovery: _NativeTurnRecovery | None = None
+    text_attempts = 0
+    failed_text_calls: list[dict[str, Any]] = []
 
     for attempt in range(attempt_limit):
         if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
-            return LLMResult(None, RuntimeError("cancelled during retry backoff"))
+            return LLMResult(
+                None,
+                RuntimeError("cancelled during retry backoff"),
+                calls=text_attempts if recovery is None else recovery.calls,
+                model_calls=failed_text_calls if recovery is None else list(recovery.model_calls),
+            )
+        if attempt > 0 and should_continue is not None and not should_continue():
+            return LLMResult(
+                None,
+                RuntimeError("deadline exceeded during retry backoff"),
+                calls=text_attempts if recovery is None else recovery.calls,
+                model_calls=failed_text_calls if recovery is None else list(recovery.model_calls),
+            )
         if attempt > 0 and on_stream_reset is not None:
             on_stream_reset()
         try:
@@ -181,6 +195,7 @@ def run_llm_call_machine(
                 if on_chunk is not None and getattr(llm, "stream_in_loop", True)
                 else None
             )
+            text_attempts += 1
             if callable(stream_fn) and on_chunk is not None:
                 stream_kwargs = _build_call_kwargs(
                     stream_fn,
@@ -216,7 +231,7 @@ def run_llm_call_machine(
 
             text_usage: dict[str, Any] = {}
             first_usage = _add_numeric_usage(text_usage, getattr(llm, "last_usage", None))
-            text_calls = [{"usage": first_usage}]
+            text_calls = [*failed_text_calls, {"usage": first_usage}]
             stop = getattr(llm, "last_stop_reason", None)
             continuations = 0
             acc_text: str = text if isinstance(text, str) else ""
@@ -227,6 +242,8 @@ def run_llm_call_machine(
                 and isinstance(acc_text, str)
             ):
                 if cancel_token is not None and getattr(cancel_token, "is_cancelled", False):
+                    break
+                if should_continue is not None and not should_continue():
                     break
                 cont_prompt = (
                     prompt
@@ -246,6 +263,7 @@ def run_llm_call_machine(
             final_text: Any = acc_text if continuations > 0 else text
             return LLMResult(
                 final_text,
+                calls=max(1, text_attempts),
                 stop_reason=stop,
                 continuations=continuations,
                 native_requested=bool(tools is not None and policy.enabled),
@@ -261,7 +279,10 @@ def run_llm_call_machine(
                     recovery.calls -= 1
                     recovery.model_calls.pop()
                     return recovery.finish(LLMResult(None, exc))
-                return LLMResult(None, exc, calls=0)
+                text_attempts = max(0, text_attempts - 1)
+                return LLMResult(None, exc, calls=text_attempts, model_calls=failed_text_calls)
+            if recovery is None:
+                failed_text_calls.append({"usage": {}})
             if recovery is not None and (
                 _is_terminal_llm_error(exc)
                 or attempt >= attempt_limit - 1
@@ -275,18 +296,24 @@ def run_llm_call_machine(
                 return LLMResult(
                     None,
                     exc,
+                    calls=max(1, text_attempts),
                     native_requested=bool(tools is not None and policy.enabled),
                     native_attempted=native_attempted,
+                    model_calls=failed_text_calls,
                 )
             if _is_prompt_too_long(exc):
                 logger.warning("Prompt too long (not retrying): %s", exc)
-                return LLMResult(None, exc)
+                return LLMResult(
+                    None, exc, calls=max(1, text_attempts), model_calls=failed_text_calls
+                )
             if use_native and isinstance(exc, NativeToolUnsupportedError):
                 logger.error("Native tool call unsupported; set use_native_tools=False: %s", exc)
                 return LLMResult(None, exc, native_requested=True, native_attempted=True)
             if type(exc).__name__ == "LLMResponsesExhausted":
                 logger.warning("Mock LLM exhausted (not retrying): %s", exc)
-                return LLMResult(None, exc)
+                return LLMResult(
+                    None, exc, calls=max(1, text_attempts), model_calls=failed_text_calls
+                )
             if use_native:
                 if attempt < max_retries:
                     wait = retry_backoff_base * (2**attempt)
@@ -324,8 +351,18 @@ def run_llm_call_machine(
                     max_retries + 1,
                     last_error,
                 )
-                return LLMResult(None, last_error)
-    return LLMResult(None, last_error)
+                return LLMResult(
+                    None,
+                    last_error,
+                    calls=max(1, text_attempts),
+                    model_calls=failed_text_calls,
+                )
+    return LLMResult(
+        None,
+        last_error,
+        calls=max(1, text_attempts) if text_attempts else 1,
+        model_calls=failed_text_calls,
+    )
 
 
 def _exec_sync_effect(

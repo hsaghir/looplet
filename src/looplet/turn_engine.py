@@ -155,26 +155,30 @@ def _hooks_allow_speculative_streaming(hooks: list[Any]) -> bool:
         _RuntimeEventHook,
         _ModelGatewayBinding,
     )
+    passive_slots = (
+        "pre_dispatch",
+        "post_dispatch",
+        "check_permission",
+        "should_stop",
+        "on_event",
+    )
     for hook in hooks:
         raw = (
             hook.hook
             if hasattr(hook, "hook") and type(hook).__name__ == "_AsyncPersistenceHook"
             else hook
         )
-        if isinstance(raw, passive_types):
-            continue
+        matched_passive = next((cls for cls in passive_types if isinstance(raw, cls)), None)
+        if matched_passive is not None:
+            if all(
+                getattr(type(raw), slot, None) is getattr(matched_passive, slot, None)
+                for slot in passive_slots
+            ):
+                continue
+            return False
         if isinstance(raw, CheckpointHook) or getattr(raw, "checkpoint_owner", False) is True:
             return False
-        if any(
-            hasattr(raw, slot)
-            for slot in (
-                "pre_dispatch",
-                "post_dispatch",
-                "check_permission",
-                "should_stop",
-                "on_event",
-            )
-        ):
+        if any(hasattr(raw, slot) for slot in passive_slots):
             return False
     return True
 
@@ -358,6 +362,16 @@ def finalize_checkpoint_restore(
         if TURN_STATE_KEY in saved_checkpoint.metadata:
             if saved_checkpoint.run_status != "completed":
                 raise ValueError("stopped assistant runs require an explicit new run identity")
+            set_run_lifecycle(
+                loop_ctx,
+                status=RunStatus.COMPLETED,
+                phase=RunPhase.TERMINAL,
+                termination_reason=saved_checkpoint.termination_reason,
+                terminal_tool=saved_checkpoint.metadata.get("accepted_terminal_tool"),
+            )
+            finalizer.bind([], state, session_log, context, llm)
+            return True
+        if saved_checkpoint.run_status == "completed":
             set_run_lifecycle(
                 loop_ctx,
                 status=RunStatus.COMPLETED,
@@ -561,10 +575,13 @@ def _intercept_tool_calls_gen(
     session_log: Any,
     context: Any,
     step_num: int,
+    *,
+    emit_lifecycle: bool = True,
 ) -> Generator[Any, Any, Any]:
     from looplet.events import LifecycleEvent as _LE
     from looplet.hook_decision import normalize_hook_return
     from looplet.loop import _InterceptResult
+    from looplet.streaming import StreamingHook
     from looplet.tools import _summarize_args_dict
     from looplet.types import ErrorKind, ToolError, ToolResult
 
@@ -573,6 +590,8 @@ def _intercept_tool_calls_gen(
         cur_step = step_num + tc_idx
         denied = False
         for hook in hooks:
+            if not emit_lifecycle and isinstance(hook, StreamingHook):
+                continue
             if hasattr(hook, "pre_dispatch"):
                 raw = yield _CallHook(hook, "pre_dispatch", (state, session_log, tc, cur_step))
                 decision = normalize_hook_return(raw, slot="pre_dispatch")
@@ -589,7 +608,7 @@ def _intercept_tool_calls_gen(
                     context=context,
                 )
                 decisions = [decision]
-            else:
+            elif emit_lifecycle:
                 decisions = yield from _emit_event_gen(
                     [hook],
                     _LE.PRE_TOOL_USE,
@@ -601,6 +620,8 @@ def _intercept_tool_calls_gen(
                     context=context,
                     tool_call=tc,
                 )
+            else:
+                decisions = []
             for decision in decisions:
                 if decision.updated_args is not None:
                     tc.args = decision.updated_args
@@ -940,6 +961,7 @@ def _handle_parse_failure_gen(
     post_dispatch_parts: list[str],
     save_step_checkpoint: Callable[[int], Generator[Any, Any, None]],
     drain_unused_stream_executor: Callable[[], Generator[Any, Any, Any]],
+    deadline_expired_fn: Callable[[], bool] | None = None,
 ) -> Generator[Any, Any, tuple[str, bool, bool, int, int, list[ToolCall]]]:
     """Attempt parse recovery or emit a __parse_error__ step.
 
@@ -1002,10 +1024,13 @@ def _handle_parse_failure_gen(
                 "system_prompt": config.system_prompt,
                 "temperature": config.recovery_temperature,
                 "cancel_token": config.cancel_token,
+                "should_continue": (
+                    (lambda: not deadline_expired_fn()) if deadline_expired_fn is not None else None
+                ),
                 "generate_kwargs": config.generate_kwargs or None,
             },
         )
-        llm_calls += 1
+        llm_calls += recovery_result.calls
         usage_calls += _count_usage_calls(recovery_result)
         if turns is None:
             _accumulate_step_usage(
@@ -1089,7 +1114,6 @@ def _handle_done_sentinel_gen(
     from looplet.tools import _summarize_args_dict  # noqa: PLC0415
     from looplet.types import RunPhase, RunStatus, Step, ToolResult  # noqa: PLC0415
 
-    _set_run_lifecycle(loop_ctx, phase=RunPhase.FINALIZING)
     tool_call = tool_calls[done_idx]
     cur_step = step_num + done_idx
     quality_gate_message: str | None = None
@@ -1135,17 +1159,16 @@ def _handle_done_sentinel_gen(
     gate_warning = _completion_gate_warning(config, tool_call, gate_warning)
     done_metadata = _terminal_step_metadata(tool_call, tool_calls[done_idx + 1 :])
 
-    if stream is not None and ToolDispatchEventCls is not None:
-        stream.emit(
-            ToolDispatchEventCls(
-                step_num=cur_step,
-                tool_name=tool_call.tool,
-                args_summary=_summarize_args_dict(tool_call.args),
-                metadata=done_metadata.get("turn", {}),
-            )
-        )
-
     if gate_warning is not None:
+        if stream is not None and ToolDispatchEventCls is not None:
+            stream.emit(
+                ToolDispatchEventCls(
+                    step_num=cur_step,
+                    tool_name=tool_call.tool,
+                    args_summary=_summarize_args_dict(tool_call.args),
+                    metadata=done_metadata.get("turn", {}),
+                )
+            )
         logger.info("Quality gate rejected done() at step %d", step_num)
         quality_gate_message = gate_warning
         step = _rejected_terminal_step(tool_call, cur_step, gate_warning, done_metadata)
@@ -1183,11 +1206,33 @@ def _handle_done_sentinel_gen(
         yield _YieldStep(step)
         return False, "", quality_gate_message, False
 
+    is_assistant_msg = tool_call.metadata.get("completion_source") == "assistant_message"
+    intercepted_result: Any = None
+    if not is_assistant_msg:
+        intercepted = yield from _intercept_tool_calls_gen(
+            [tool_call],
+            hooks,
+            state,
+            session_log,
+            context,
+            cur_step,
+            emit_lifecycle=False,
+        )
+        post_dispatch_parts.extend(intercepted.extra_context)
+        intercepted_result = intercepted.intercepted.get(0)
+
+    if stream is not None and ToolDispatchEventCls is not None:
+        stream.emit(
+            ToolDispatchEventCls(
+                step_num=cur_step,
+                tool_name=tool_call.tool,
+                args_summary=_summarize_args_dict(tool_call.args),
+                metadata=done_metadata.get("turn", {}),
+            )
+        )
+
     done_ctx = make_tool_ctx(tool_call, cur_step, effective_llm)
-    if (
-        checkpoint_store is not None
-        and tool_call.metadata.get("completion_source") != "assistant_message"
-    ):
+    if checkpoint_store is not None and not is_assistant_msg and intercepted_result is None:
         done_pending_cp = _pending_dispatch_checkpoint(
             **build_pending_dispatch_kwargs(
                 loop_ctx,
@@ -1208,27 +1253,50 @@ def _handle_done_sentinel_gen(
                 key=f"step_{csd}_pending",
             )
         )
-    if tool_call.metadata.get("completion_source") == "assistant_message":
+    if is_assistant_msg:
         tool_result = ToolResult(
             tool=tool_call.tool,
             args_summary="assistant message",
             data=dict(tool_call.args),
         )
+    elif intercepted_result is not None:
+        tool_result = intercepted_result
     else:
         tool_result = yield _DispatchSingleTool(tools, tool_call, done_ctx)
     _normalize_done_rejection(tool_result)
 
-    pd_done = yield from _run_post_dispatch_hooks_gen(
-        tool_call,
-        tool_result,
-        hooks,
-        state,
-        session_log,
-        context,
-        cur_step,
-        emit_lifecycle=False,
-    )
+    try:
+        pd_done = yield from _run_post_dispatch_hooks_gen(
+            tool_call,
+            tool_result,
+            hooks,
+            state,
+            session_log,
+            context,
+            cur_step,
+            emit_lifecycle=False,
+        )
+    except BaseException:
+        failed_step = Step(
+            number=cur_step,
+            tool_call=tool_call,
+            tool_result=tool_result,
+            metadata=done_metadata,
+        )
+        yield _AppendStep(state, failed_step)
+        history.record_step(
+            failed_step,
+            theory=tool_call.args.get("__theory__", ""),
+            entities=[],
+            findings=[],
+            highlights=[],
+            recall_key=tool_result.result_key or "",
+        )
+        yield from save_step_checkpoint(cur_step)
+        raise
+
     tool_result = pd_done.tool_result
+    post_dispatch_parts.extend(pd_done.extra_context)
     rejection_reason = _normalize_done_rejection(tool_result)
     rejected_done = rejection_reason is not None
     done_metadata["terminal_accepted"] = not rejected_done
@@ -1275,7 +1343,7 @@ def _handle_done_sentinel_gen(
         yield from _notify_post_step_gen(hooks, state, session_log, cur_step)
         yield from save_step_checkpoint(cur_step)
         yield _YieldStep(step)
-        return False, "", quality_gate_message, True
+        return False, pd_done.stop_reason or "", quality_gate_message, False
 
     _set_run_lifecycle(
         loop_ctx,
@@ -1370,6 +1438,7 @@ def _finalize_turn_machine_gen(
         termination_reason=stop_reason,
     )
 
+    end_hook_failure: BaseException | None = None
     for end_hook in finalizer._take_hooks():
         try:
             extra_c = yield _CallHook(end_hook, "on_loop_end", finalizer._args)
@@ -1377,6 +1446,11 @@ def _finalize_turn_machine_gen(
                 llm_calls += extra_c
         except _AdmissionDenied as exc:
             state.metadata.setdefault("post_run_model_denials", []).append(exc.termination_reason)
+        except BaseException as exc:
+            if end_hook_failure is None:
+                end_hook_failure = exc
+    if end_hook_failure is not None:
+        raise end_hook_failure
 
     if turns is not None:
         llm_calls = turns.call_total(llm_calls)
@@ -1625,6 +1699,11 @@ def _run_primary_llm_turn_gen(
         nonlocal stream_submitted_count, stream_halted
         if stream_state.executor is None or stream_halted:
             return
+        if (
+            config.cancel_token is not None and getattr(config.cancel_token, "is_cancelled", False)
+        ) or _deadline_expired(loop_ctx):
+            stream_halted = True
+            return
         if stream_submitted_count >= max(0, int(getattr(state, "budget_remaining", 0))):
             stream_halted = True
             return
@@ -1700,8 +1779,8 @@ def _run_primary_llm_turn_gen(
     turn_usage_calls = _count_usage_calls(llm_result)
     usage_calls += turn_usage_calls
     _record_run_stats(state, llm_calls=llm_calls, usage_calls=usage_calls, config=config)
-    if _deadline_expired(loop_ctx) and turns is None:
-        yield from drain_unused_stream_executor()
+    if _deadline_expired(loop_ctx):
+        discarded_stream_receipts = yield from drain_unused_stream_executor()
         return (
             llm_result,
             discarded_stream_receipts,
@@ -1847,6 +1926,26 @@ def _dispatch_regular_calls_gen(
             group, hooks, state, session_log, context, group_step
         )
         post_dispatch_parts.extend(intercepted.extra_context)
+        if stream is not None and ToolDispatchEventCls is not None:
+            for index, call in enumerate(group):
+                cur_step = group_step + index
+                tool_spec = tools.get(call.tool)
+                dispatch_mode = (
+                    "parallel"
+                    if config.concurrent_dispatch
+                    and tool_spec is not None
+                    and tool_spec.is_concurrent_safe(call.args)
+                    else "serial"
+                )
+                event_metadata = _step_metadata(call, dispatch_mode=dispatch_mode).get("turn", {})
+                stream.emit(
+                    ToolDispatchEventCls(
+                        step_num=cur_step,
+                        tool_name=call.tool,
+                        args_summary=_summarize_args_dict(call.args),
+                        metadata=event_metadata,
+                    )
+                )
         dispatch_items = [
             (index, call)
             for index, call in enumerate(group)
@@ -1938,25 +2037,44 @@ def _dispatch_regular_calls_gen(
             )
             event_metadata = _step_metadata(tool_call, dispatch_mode=dispatch_mode).get("turn", {})
 
-            if stream is not None and ToolDispatchEventCls is not None:
-                stream.emit(
-                    ToolDispatchEventCls(
-                        step_num=cur_step,
-                        tool_name=tool_call.tool,
-                        args_summary=_summarize_args_dict(tool_call.args),
-                        metadata=event_metadata,
-                    )
+            try:
+                pd = yield from _run_post_dispatch_hooks_gen(
+                    tool_call,
+                    tool_result,
+                    hooks,
+                    state,
+                    session_log,
+                    context,
+                    cur_step,
                 )
+            except BaseException:
+                failed_step = Step(
+                    number=cur_step,
+                    tool_call=tool_call,
+                    tool_result=tool_result,
+                    metadata=_step_metadata(tool_call, dispatch_mode=dispatch_mode),
+                )
+                if (
+                    tool_spec
+                    and tool_spec.free
+                    and not was_intercepted
+                    and tool_result.error is None
+                ):
+                    failed_step.metadata["budget_free"] = True
+                yield _AppendStep(state, failed_step)
+                commit_step_to_history(
+                    step=failed_step,
+                    cur_step=cur_step,
+                    state=state,
+                    history=history,
+                    extract_entities=extract_entities,
+                    extract_step_metadata=extract_step_metadata,
+                    all_step_entities=all_step_entities,
+                    already_appended=True,
+                )
+                yield from save_step_checkpoint(cur_step)
+                raise
 
-            pd = yield from _run_post_dispatch_hooks_gen(
-                tool_call,
-                tool_result,
-                hooks,
-                state,
-                session_log,
-                context,
-                cur_step,
-            )
             tool_result = pd.tool_result
             post_dispatch_parts.extend(pd.extra_context)
             if pd.stop_reason is not None:
@@ -2750,14 +2868,22 @@ def run_turn_machine(
             if d.additional_context:
                 post_dispatch_parts.append(d.additional_context)
 
-        if turns is not None and (
-            (hook_requested_stop and turns.persistent_admission)
-            or _deadline_expired(loop_ctx)
-            or (config.cancel_token is not None and config.cancel_token.is_cancelled)
+        if _deadline_expired(loop_ctx) or (
+            turns is not None
+            and (
+                (hook_requested_stop and turns.persistent_admission)
+                or (
+                    config.cancel_token is not None
+                    and getattr(config.cancel_token, "is_cancelled", False)
+                )
+            )
         ):
+            yield from _drain_unused_stream_executor()
             if _deadline_expired(loop_ctx):
                 stop_reason = "deadline_exceeded"
-            elif config.cancel_token is not None and config.cancel_token.is_cancelled:
+            elif config.cancel_token is not None and getattr(
+                config.cancel_token, "is_cancelled", False
+            ):
                 stop_reason = "cancelled"
             break
         if turns is not None and llm_result.failure_reason in {
@@ -2767,6 +2893,7 @@ def run_turn_machine(
             "deadline_exceeded",
             "unsupported_context",
         }:
+            yield from _drain_unused_stream_executor()
             stop_reason = llm_result.failure_reason
             break
 
@@ -2905,11 +3032,13 @@ def run_turn_machine(
                 post_dispatch_parts=post_dispatch_parts,
                 save_step_checkpoint=_save_step_checkpoint,
                 drain_unused_stream_executor=_drain_unused_stream_executor,
+                deadline_expired_fn=lambda: _deadline_expired(loop_ctx),
             )
             if done:
                 break
             if should_continue:
                 continue
+            consecutive_parse_failures = 0
         else:
             consecutive_parse_failures = 0
 
@@ -3022,6 +3151,9 @@ def run_turn_machine(
             if done_accepted:
                 done = True
                 stop_reason = done_reason
+            elif done_reason:
+                stop_reason = done_reason
+                hook_requested_stop = True
             if should_continue:
                 continue
 

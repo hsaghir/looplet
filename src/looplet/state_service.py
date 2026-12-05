@@ -84,6 +84,7 @@ SOCKET_ENV_VAR = "LOOPLET_STATE_SOCKET"
 #: Per-service env var prefix: ``LOOPLET_STATE_<NAME>`` carries the socket
 #: path for service ``<name>`` to clients that share several services.
 PER_SERVICE_ENV_PREFIX = "LOOPLET_STATE_"
+_ENV_LOCK = threading.Lock()
 _EXPORTED_ENV_OWNERS: dict[str, list["StateServiceHandle"]] = {}
 _EXPORTED_ENV_BASE: dict[str, tuple[bool, str | None]] = {}
 
@@ -96,9 +97,14 @@ class StateServiceError(RuntimeError):
         self.effect_unknown = effect_unknown
 
 
-def _send_error(sock: socket.socket, rid: Any, message: str) -> None:
+def _send_error(
+    sock: socket.socket, rid: Any, message: str, *, effect_unknown: bool = False
+) -> None:
     try:
-        _send_line(sock, {"id": rid, "error": {"message": message}})
+        err: dict[str, Any] = {"message": message}
+        if effect_unknown:
+            err["effect_unknown"] = True
+        _send_line(sock, {"id": rid, "error": err})
     except (OSError, TypeError, ValueError):
         pass
 
@@ -135,6 +141,8 @@ class StateServiceBase:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._connections_lock = threading.Lock()
+        self._connections: set[socket.socket] = set()
 
     # -- introspection -------------------------------------------------
     def _public_methods(self) -> list[str]:
@@ -190,9 +198,26 @@ class StateServiceBase:
                     conn, _ = srv.accept()
                 except socket.timeout:
                     continue
+                if self._stop.is_set():
+                    conn.close()
+                    break
+                with self._connections_lock:
+                    self._connections.add(conn)
                 threading.Thread(target=self._serve_conn, args=(conn,), daemon=True).start()
         finally:
             srv.close()
+            with self._connections_lock:
+                connections = list(self._connections)
+                self._connections.clear()
+            for conn in connections:
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    conn.close()
+                except OSError:
+                    pass
             if os.path.exists(path):
                 try:
                     os.unlink(path)
@@ -214,6 +239,8 @@ class StateServiceBase:
         except (OSError, ValueError):  # pragma: no cover - client gone
             return
         finally:
+            with self._connections_lock:
+                self._connections.discard(conn)
             try:
                 conn.close()
             except OSError:  # pragma: no cover - best effort
@@ -253,13 +280,21 @@ class StateServiceBase:
                     {"id": rid, "error": {"message": f"unknown method {method!r}"}},
                 )
                 return
+        except StateServiceError as exc:
+            _send_error(conn, rid, str(exc), effect_unknown=exc.effect_unknown)
+            return
         except Exception as exc:  # noqa: BLE001 - report, never crash the server
-            _send_error(conn, rid, str(exc))
+            _send_error(conn, rid, str(exc), effect_unknown=(method == "state/call"))
             return
         try:
             _send_line(conn, {"id": rid, "result": result})
         except (TypeError, ValueError) as exc:
-            _send_error(conn, rid, f"result is not JSON-serializable: {exc}")
+            _send_error(
+                conn,
+                rid,
+                f"result is not JSON-serializable: {exc}",
+                effect_unknown=(method == "state/call"),
+            )
 
 
 # ── client ────────────────────────────────────────────────────
@@ -408,7 +443,13 @@ class StateServiceClient:
                     effect_unknown=True,
                 )
             if parsed.get("error"):
-                raise StateServiceError(str(parsed["error"].get("message", "error")))
+                err = parsed["error"]
+                if isinstance(err, dict):
+                    raise StateServiceError(
+                        str(err.get("message", "error")),
+                        effect_unknown=bool(err.get("effect_unknown", False)),
+                    )
+                raise StateServiceError(str(err))
             return parsed.get("result") or {}
 
     def call(self, name: str, *args: Any, **kwargs: Any) -> Any:
@@ -486,13 +527,17 @@ class StateServiceHandle:
     def export_env(self) -> None:
         """Expose this service to child processes until :meth:`close`."""
         env_name = f"{PER_SERVICE_ENV_PREFIX}{self.name.upper()}"
-        if self._exported_env is None:
-            owners = _EXPORTED_ENV_OWNERS.setdefault(env_name, [])
-            if not owners:
-                _EXPORTED_ENV_BASE[env_name] = (env_name in os.environ, os.environ.get(env_name))
-            owners.append(self)
-            self._exported_env = (env_name, *_EXPORTED_ENV_BASE[env_name])
-        os.environ[env_name] = self.socket_path
+        with _ENV_LOCK:
+            if self._exported_env is None:
+                owners = _EXPORTED_ENV_OWNERS.setdefault(env_name, [])
+                if not owners:
+                    _EXPORTED_ENV_BASE[env_name] = (
+                        env_name in os.environ,
+                        os.environ.get(env_name),
+                    )
+                owners.append(self)
+                self._exported_env = (env_name, *_EXPORTED_ENV_BASE[env_name])
+            os.environ[env_name] = self.socket_path
 
     def set_run_envelope(self, envelope: RunEnvelope | None) -> None:
         """Bind host correlation context to the owned client."""
@@ -576,23 +621,24 @@ class StateServiceHandle:
             pass
         proc = self.proc
         _terminate_and_reap(proc)
-        if self._exported_env is not None:
-            env_name, existed, previous = self._exported_env
-            owners = _EXPORTED_ENV_OWNERS.get(env_name, [])
-            if self in owners:
-                owners.remove(self)
-            if owners:
-                os.environ[env_name] = owners[-1].socket_path
-            elif os.environ.get(env_name) == self.socket_path:
-                if existed:
-                    assert previous is not None
-                    os.environ[env_name] = previous
-                else:
-                    os.environ.pop(env_name, None)
-            if not owners:
-                _EXPORTED_ENV_OWNERS.pop(env_name, None)
-                _EXPORTED_ENV_BASE.pop(env_name, None)
-            self._exported_env = None
+        with _ENV_LOCK:
+            if self._exported_env is not None:
+                env_name, existed, previous = self._exported_env
+                owners = _EXPORTED_ENV_OWNERS.get(env_name, [])
+                if self in owners:
+                    owners.remove(self)
+                if owners:
+                    os.environ[env_name] = owners[-1].socket_path
+                elif os.environ.get(env_name) == self.socket_path:
+                    if existed:
+                        assert previous is not None
+                        os.environ[env_name] = previous
+                    else:
+                        os.environ.pop(env_name, None)
+                if not owners:
+                    _EXPORTED_ENV_OWNERS.pop(env_name, None)
+                    _EXPORTED_ENV_BASE.pop(env_name, None)
+                self._exported_env = None
         for p in (self.socket_path, self._socket_dir):
             try:
                 if os.path.isdir(p):

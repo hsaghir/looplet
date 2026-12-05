@@ -18,8 +18,11 @@ while staying domain-agnostic.
 from __future__ import annotations
 
 import logging
+import posixpath
+import re
 import threading
 from collections import OrderedDict
+from collections.abc import Sequence
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -32,6 +35,425 @@ if TYPE_CHECKING:
     from looplet.types import AgentState
 
 logger = logging.getLogger(__name__)
+
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ash", "ksh"})
+_SIMPLE_WRAPPERS = frozenset({"nohup", "command", "exec"})
+_ANSI_C_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "E": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "?": "?",
+}
+
+
+@dataclass(frozen=True)
+class DecodedShellCommand:
+    """Result of parsing a POSIX-style shell command string."""
+
+    commands: tuple[tuple[str, ...], ...]
+    is_single_simple: bool
+    has_complex_syntax: bool
+    parse_error: str | None = None
+
+
+def _decode_ansi_c_chunk(text: str, pos: int) -> tuple[str, int, bool]:
+    """Decode $'...' starting after $'. Returns (decoded, next_pos, closed)."""
+    out: list[str] = []
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch == "'":
+            return "".join(out), pos + 1, True
+        if ch == "\\" and pos + 1 < n:
+            esc = text[pos + 1]
+            if esc in _ANSI_C_ESCAPES:
+                out.append(_ANSI_C_ESCAPES[esc])
+                pos += 2
+                continue
+            if esc == "x":
+                m = re.match(r"[0-9A-Fa-f]{1,2}", text[pos + 2 :])
+                if m:
+                    out.append(chr(int(m.group(0), 16)))
+                    pos += 2 + len(m.group(0))
+                    continue
+            if esc in ("u", "U"):
+                width = 4 if esc == "u" else 8
+                m = re.match(rf"[0-9A-Fa-f]{{1,{width}}}", text[pos + 2 :])
+                if m:
+                    code = int(m.group(0), 16)
+                    if 0 <= code <= 0x10FFFF:
+                        out.append(chr(code))
+                    pos += 2 + len(m.group(0))
+                    continue
+            if "0" <= esc <= "7":
+                m = re.match(r"[0-7]{1,3}", text[pos + 1 :])
+                if m:
+                    out.append(chr(int(m.group(0), 8) & 0xFF))
+                    pos += 1 + len(m.group(0))
+                    continue
+            out.append("\\" + esc)
+            pos += 2
+            continue
+        out.append(ch)
+        pos += 1
+    return "".join(out), pos, False
+
+
+def _tokenize_shell(command: str) -> tuple[list[tuple[str, str]], bool, str | None]:
+    """Tokenize shell input into ``(kind, value)`` tokens where kind is 'word' or 'op'."""
+    tokens: list[tuple[str, str]] = []
+    has_complex = False
+    n = len(command)
+    i = 0
+
+    while i < n:
+        ch = command[i]
+        # Skip whitespace (space/tab) and line continuations.
+        if ch in (" ", "\t", "\r"):
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n and command[i + 1] == "\n":
+            i += 2
+            continue
+        if ch == "#":
+            while i < n and command[i] != "\n":
+                i += 1
+            continue
+        if ch in ("\n", ";"):
+            tokens.append(("op", ";"))
+            has_complex = True
+            i += 1
+            continue
+        if ch in ("|", "&"):
+            if i + 1 < n and command[i + 1] == ch:
+                tokens.append(("op", ch + ch))
+                i += 2
+            else:
+                tokens.append(("op", ch))
+                i += 1
+            has_complex = True
+            continue
+        if ch in ("(", ")", "{", "}"):
+            tokens.append(("op", ch))
+            has_complex = True
+            i += 1
+            continue
+        if ch in ("<", ">"):
+            op = ch
+            if i + 1 < n and command[i + 1] in (ch, "&"):
+                op = command[i : i + 2]
+                i += 2
+            else:
+                i += 1
+            tokens.append(("redir", op))
+            has_complex = True
+            continue
+
+        # Parse a shell word (possibly concatenated across quotes/escapes).
+        buf: list[str] = []
+        word_started_digits_only = True
+        while i < n:
+            c = command[i]
+            if c in (" ", "\t", "\r", "\n", ";", "|", "&", "(", ")", "<", ">"):
+                if c in ("<", ">") and word_started_digits_only and buf and "".join(buf).isdigit():
+                    # Numeric fd prefix on redirection (e.g., 2>&1)
+                    buf.clear()
+                    tokens.append(("redir", c))
+                    has_complex = True
+                    i += 1
+                    if i < n and command[i] in (c, "&"):
+                        i += 1
+                    break
+                break
+            if c == "\\" and i + 1 < n:
+                if command[i + 1] == "\n":
+                    i += 2
+                    continue
+                buf.append(command[i + 1])
+                word_started_digits_only = False
+                i += 2
+                continue
+            if c == "'":
+                word_started_digits_only = False
+                i += 1
+                end = command.find("'", i)
+                if end == -1:
+                    return tokens, True, "unclosed single quote"
+                buf.append(command[i:end])
+                i = end + 1
+                continue
+            if c == "$" and i + 1 < n and command[i + 1] == "'":
+                word_started_digits_only = False
+                decoded, next_i, closed = _decode_ansi_c_chunk(command, i + 2)
+                if not closed:
+                    return tokens, True, "unclosed ANSI-C quote"
+                buf.append(decoded)
+                i = next_i
+                continue
+            if c == '"':
+                word_started_digits_only = False
+                i += 1
+                closed = False
+                while i < n:
+                    dc = command[i]
+                    if dc == '"':
+                        i += 1
+                        closed = True
+                        break
+                    if dc == "\\" and i + 1 < n:
+                        nxt = command[i + 1]
+                        if nxt == "\n":
+                            i += 2
+                            continue
+                        if nxt in ('"', "\\", "$", "`"):
+                            buf.append(nxt)
+                            i += 2
+                            continue
+                        buf.append("\\" + nxt)
+                        i += 2
+                        continue
+                    if dc in ("$", "`"):
+                        has_complex = True
+                    buf.append(dc)
+                    i += 1
+                if not closed:
+                    return tokens, True, "unclosed double quote"
+                continue
+            if c in ("$", "`"):
+                has_complex = True
+            if not c.isdigit():
+                word_started_digits_only = False
+            buf.append(c)
+            i += 1
+        if buf or not tokens or tokens[-1][0] != "redir":
+            tokens.append(("word", "".join(buf)))
+
+    return tokens, has_complex, None
+
+
+def _unwrap_command(argv: list[str], *, depth: int = 0) -> tuple[list[tuple[str, ...]], bool]:
+    """Strip leading assignments and unwrap common launcher/shell wrappers."""
+    if depth >= 6 or not argv:
+        return [], False
+
+    idx = 0
+    saw_wrapper = False
+    while idx < len(argv) and _ENV_ASSIGN_RE.match(argv[idx]):
+        saw_wrapper = True
+        idx += 1
+    if idx >= len(argv):
+        return [], saw_wrapper
+
+    cmd = argv[idx:]
+    prog = posixpath.basename(cmd[0])
+    out: list[tuple[str, ...]] = [tuple(cmd)]
+
+    if prog in _SIMPLE_WRAPPERS and len(cmd) > 1:
+        saw_wrapper = True
+        pos = 1
+        while pos < len(cmd) and cmd[pos].startswith("-"):
+            if cmd[pos] == "--":
+                pos += 1
+                break
+            pos += 1
+        nested, _ = _unwrap_command(cmd[pos:], depth=depth + 1)
+        out.extend(nested)
+    elif prog == "env" and len(cmd) > 1:
+        saw_wrapper = True
+        pos = 1
+        while pos < len(cmd):
+            tok = cmd[pos]
+            if tok == "--":
+                pos += 1
+                break
+            if tok in ("-S", "--split-string") and pos + 1 < len(cmd):
+                inner = decode_shell_commands(cmd[pos + 1], _depth=depth + 1)
+                out.extend(inner.commands)
+                pos += 2
+                continue
+            if tok.startswith("--split-string="):
+                inner = decode_shell_commands(tok.split("=", 1)[1], _depth=depth + 1)
+                out.extend(inner.commands)
+                pos += 1
+                continue
+            if tok in ("-u", "-C", "--unset", "--chdir"):
+                pos += 2
+                continue
+            if tok.startswith("-") or _ENV_ASSIGN_RE.match(tok):
+                pos += 1
+                continue
+            break
+        nested, _ = _unwrap_command(cmd[pos:], depth=depth + 1)
+        out.extend(nested)
+    elif prog in ("sudo", "nice", "ionice", "stdbuf", "timeout") and len(cmd) > 1:
+        saw_wrapper = True
+        pos = 1
+        while pos < len(cmd) and cmd[pos].startswith("-"):
+            tok = cmd[pos]
+            if tok == "--":
+                pos += 1
+                break
+            if tok in ("-u", "-g", "-k", "-s", "-i", "-o", "-e", "-n") and pos + 1 < len(cmd):
+                pos += 2
+                continue
+            pos += 1
+        if prog == "timeout" and pos < len(cmd) and not cmd[pos].startswith("-"):
+            pos += 1  # duration argument
+        nested, _ = _unwrap_command(cmd[pos:], depth=depth + 1)
+        out.extend(nested)
+    elif prog == "xargs" and len(cmd) > 1:
+        saw_wrapper = True
+        pos = 1
+        while pos < len(cmd) and cmd[pos].startswith("-"):
+            tok = cmd[pos]
+            if tok == "--":
+                pos += 1
+                break
+            if tok in ("-I", "-n", "-P", "-d", "-L", "-s") and pos + 1 < len(cmd):
+                pos += 2
+                continue
+            pos += 1
+        nested, _ = _unwrap_command(cmd[pos:], depth=depth + 1)
+        out.extend(nested)
+    elif prog in _SHELL_NAMES:
+        for pos in range(1, len(cmd) - 1):
+            flag = cmd[pos]
+            if flag == "--":
+                break
+            if flag == "-c" or (flag.startswith("-") and not flag.startswith("--") and "c" in flag):
+                saw_wrapper = True
+                inner = decode_shell_commands(cmd[pos + 1], _depth=depth + 1)
+                out.extend(inner.commands)
+                break
+
+    return out, saw_wrapper
+
+
+def decode_shell_commands(command: str, *, _depth: int = 0) -> DecodedShellCommand:
+    """Decode a POSIX shell command string into normalized simple-command argvs.
+
+    Expansions, redirections, pipelines, command lists, subshells, and wrappers
+    set ``has_complex_syntax=True`` (so ``is_single_simple=False``) while still
+    extracting inner simple commands so deny/ask rules can inspect them.
+    """
+    if _depth >= 6:
+        return DecodedShellCommand(commands=(), is_single_simple=False, has_complex_syntax=True)
+    if not isinstance(command, str) or not command.strip():
+        return DecodedShellCommand(commands=(), is_single_simple=False, has_complex_syntax=False)
+
+    tokens, has_complex, parse_err = _tokenize_shell(command)
+    if parse_err is not None:
+        return DecodedShellCommand(
+            commands=(),
+            is_single_simple=False,
+            has_complex_syntax=True,
+            parse_error=parse_err,
+        )
+
+    raw_segments: list[list[str]] = []
+    cur: list[str] = []
+    skip_next_word = False
+    for kind, val in tokens:
+        if kind == "redir":
+            skip_next_word = True
+            continue
+        if kind == "op":
+            skip_next_word = False
+            if cur:
+                raw_segments.append(cur)
+                cur = []
+            continue
+        if skip_next_word:
+            skip_next_word = False
+            continue
+        cur.append(val)
+    if cur:
+        raw_segments.append(cur)
+
+    commands: list[tuple[str, ...]] = []
+    saw_wrapper = False
+    for seg in raw_segments:
+        extracted, wrapped = _unwrap_command(seg, depth=_depth)
+        saw_wrapper = saw_wrapper or wrapped
+        commands.extend(extracted)
+
+    is_single_simple = (
+        not has_complex and not saw_wrapper and len(raw_segments) == 1 and len(commands) == 1
+    )
+    return DecodedShellCommand(
+        commands=tuple(commands),
+        is_single_simple=is_single_simple,
+        has_complex_syntax=has_complex or saw_wrapper,
+    )
+
+
+def _argv_matches_prefix(argv: Sequence[str], prefix: Sequence[str]) -> bool:
+    if len(argv) < len(prefix) or not prefix:
+        return False
+    prog = argv[0]
+    if prog != prefix[0] and posixpath.basename(prog) != prefix[0]:
+        return False
+    return list(argv[1 : len(prefix)]) == list(prefix[1:])
+
+
+def shell_argv_matcher(
+    prefix: Sequence[str],
+    *,
+    strict_simple: bool = False,
+    arg_keys: Sequence[str] = ("command", "cmd"),
+) -> ArgMatcher:
+    """Build an ``ArgMatcher`` that matches shell commands against ``prefix``.
+
+    Args:
+        prefix: Leading command tokens (1 to 8 non-empty strings), e.g.
+            ``["git", "push"]`` or ``["rm", "-rf"]``.
+        strict_simple: When ``True`` (recommended for ``ALLOW`` rules), matches
+            **only** a single literal simple command with no pipes, command
+            lists, redirections, subshells, expansions, or wrappers. When
+            ``False`` (recommended for ``DENY`` / ``ASK`` rules), matches any
+            decoded simple command across pipelines, lists, quotes/escapes,
+            and wrappers.
+        arg_keys: Argument field names checked in order for the shell string.
+    """
+    tokens = tuple(str(tok) for tok in prefix)
+    if not (1 <= len(tokens) <= 8) or any(not tok.strip() for tok in tokens):
+        raise ValueError("prefix must contain 1 to 8 non-empty tokens")
+    keys = tuple(str(k) for k in arg_keys)
+
+    def _match(args: dict[str, Any]) -> bool:
+        raw_cmd: str | None = None
+        for key in keys:
+            val = args.get(key)
+            if isinstance(val, str):
+                raw_cmd = val
+                break
+        if raw_cmd is None:
+            return False
+        decoded = decode_shell_commands(raw_cmd)
+        if decoded.parse_error is not None:
+            return False
+        if strict_simple:
+            if not decoded.is_single_simple or len(decoded.commands) != 1:
+                return False
+            return _argv_matches_prefix(decoded.commands[0], tokens)
+        return any(_argv_matches_prefix(cmd, tokens) for cmd in decoded.commands)
+
+    _match.__looplet_arg_matcher_spec__ = {  # type: ignore[attr-defined]
+        "argv_prefix": list(tokens),
+        "strict_simple": bool(strict_simple),
+        "arg_keys": list(keys),
+    }
+    return _match
 
 
 def _same_action_value(before: Any, after: Any) -> bool:
@@ -251,6 +673,51 @@ class PermissionEngine:
             )
         )
         return self
+
+    def allow_shell_prefix(
+        self,
+        tool: str,
+        prefix: Sequence[str],
+        *,
+        reason: str = "",
+        arg_keys: Sequence[str] = ("command", "cmd"),
+    ) -> "PermissionEngine":
+        """Allow only a single literal simple shell command matching ``prefix``."""
+        return self.allow(
+            tool,
+            arg_matcher=shell_argv_matcher(prefix, strict_simple=True, arg_keys=arg_keys),
+            reason=reason or f"allowed simple command prefix {' '.join(prefix)!r}",
+        )
+
+    def deny_shell_prefix(
+        self,
+        tool: str,
+        prefix: Sequence[str],
+        *,
+        reason: str = "",
+        arg_keys: Sequence[str] = ("command", "cmd"),
+    ) -> "PermissionEngine":
+        """Deny any decoded simple command (including across pipes/wrappers) matching ``prefix``."""
+        return self.deny(
+            tool,
+            arg_matcher=shell_argv_matcher(prefix, strict_simple=False, arg_keys=arg_keys),
+            reason=reason or f"denied shell command prefix {' '.join(prefix)!r}",
+        )
+
+    def ask_shell_prefix(
+        self,
+        tool: str,
+        prefix: Sequence[str],
+        *,
+        reason: str = "",
+        arg_keys: Sequence[str] = ("command", "cmd"),
+    ) -> "PermissionEngine":
+        """Require approval for any decoded simple command matching ``prefix``."""
+        return self.ask(
+            tool,
+            arg_matcher=shell_argv_matcher(prefix, strict_simple=False, arg_keys=arg_keys),
+            reason=reason or f"approval required for shell command prefix {' '.join(prefix)!r}",
+        )
 
     def allow_read_only(
         self, tools: Any, *, reason: str = "read-only tool call"

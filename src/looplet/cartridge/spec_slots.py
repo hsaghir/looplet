@@ -19,6 +19,7 @@ from looplet.permissions import (
     PermissionEngine,
     PermissionHook,
     PermissionRule,
+    shell_argv_matcher,
 )
 from looplet.validation import FieldSpec, OutputSchema
 
@@ -53,20 +54,41 @@ _DECISION_BY_KEY: dict[str, PermissionDecision] = {
 
 
 def _make_arg_matcher(spec: dict[str, Any]) -> Any:
-    """Build an ``ArgMatcher`` from the ``matches:`` / ``contains:`` shorthand.
+    """Build an ``ArgMatcher`` from ``matches:``, ``contains:``, or ``argv_prefix:``.
 
     * ``matches:`` requires an equality match against the named arg.
     * ``contains:`` requires the named arg to be a string containing
       the substring.
+    * ``argv_prefix:`` matches shell-decoded command prefixes (strict simple
+      command when ``strict_simple=True``; all decoded subcommands otherwise).
 
     Returning ``None`` means the rule matches regardless of args.
     """
+    argv_prefix = spec.get("argv_prefix")
     matches = spec.get("matches") or {}
     contains = spec.get("contains") or {}
-    if not matches and not contains:
+    if argv_prefix is not None and not matches and not contains:
+        return shell_argv_matcher(
+            argv_prefix,
+            strict_simple=bool(spec.get("strict_simple", False)),
+            arg_keys=spec.get("arg_keys") or ("command", "cmd"),
+        )
+    if not matches and not contains and argv_prefix is None:
         return None
 
+    argv_pred = (
+        shell_argv_matcher(
+            argv_prefix,
+            strict_simple=bool(spec.get("strict_simple", False)),
+            arg_keys=spec.get("arg_keys") or ("command", "cmd"),
+        )
+        if argv_prefix is not None
+        else None
+    )
+
     def _match(args: dict[str, Any]) -> bool:
+        if argv_pred is not None and not argv_pred(args):
+            return False
         for key, expected in matches.items():
             if args.get(key) != expected:
                 return False
@@ -78,14 +100,18 @@ def _make_arg_matcher(spec: dict[str, Any]) -> Any:
 
     # Round-trip metadata: stamp the closure with the spec that
     # produced it so ``preset_to_cartridge`` can reproduce the matcher
-    # declaratively (re-emitting ``matches:`` / ``contains:`` instead
-    # of failing on the closure). Without this, every cartridge that
-    # uses ``permissions: deny: contains:`` loses its rules on
-    # round-trip because the closure isn't importable.
-    _match.__looplet_arg_matcher_spec__ = {  # type: ignore[attr-defined]
+    # declaratively (re-emitting ``matches:`` / ``contains:`` / ``argv_prefix:``
+    # instead of failing on the closure).
+    spec_meta: dict[str, Any] = {
         "matches": dict(matches) if matches else {},
         "contains": dict(contains) if contains else {},
     }
+    if argv_prefix is not None:
+        spec_meta["argv_prefix"] = [str(tok) for tok in argv_prefix]
+        spec_meta["strict_simple"] = bool(spec.get("strict_simple", False))
+        if spec.get("arg_keys") is not None:
+            spec_meta["arg_keys"] = [str(k) for k in spec["arg_keys"]]
+    _match.__looplet_arg_matcher_spec__ = spec_meta  # type: ignore[attr-defined]
     return _match
 
 
@@ -148,6 +174,8 @@ def compile_permissions_block(block: dict[str, Any]) -> PermissionHook:
         decision = _DECISION_BY_KEY[slot_key]
         for entry in rules:
             normalised = _normalise_rule_entry(entry)
+            if "argv_prefix" in normalised and "strict_simple" not in normalised:
+                normalised["strict_simple"] = slot_key == "allow"
             engine.rules.append(
                 PermissionRule(
                     tool=normalised["tool"],

@@ -187,7 +187,12 @@ if TYPE_CHECKING:
         RewriteThread,
         Stop,
     )
-    from looplet.limits import BudgetWarningHook, PerToolLimitHook, ToolCallBudgetHook
+    from looplet.limits import (
+        BudgetWarningHook,
+        PerToolLimitHook,
+        SettlementHook,
+        ToolCallBudgetHook,
+    )
     from looplet.loop import (
         DomainAdapter,
         LoopConfig,
@@ -230,10 +235,13 @@ if TYPE_CHECKING:
         trace_context_env,
     )
     from looplet.permissions import (
+        DecodedShellCommand,
         PermissionDecision,
         PermissionEngine,
         PermissionHook,
         PermissionRule,
+        decode_shell_commands,
+        shell_argv_matcher,
     )
     from looplet.presets import (
         AgentPreset,
@@ -244,7 +252,9 @@ if TYPE_CHECKING:
     )
     from looplet.prompts import preview_prompt
     from looplet.provenance import (
+        OutputQuoteVerification,
         ProvenanceSink,
+        ToolOutputProvenanceHook,
         TrajectoryRecorder,
         async_replay_loop,
         load_model_attempts,
@@ -278,6 +288,7 @@ if TYPE_CHECKING:
         StateServiceClient,
         StateServiceHandle,
     )
+    from looplet.steering import SteeringHook, SteeringQueue
     from looplet.streaming import (
         AsyncStreamingToolExecutor,
         StreamingHook,
@@ -330,6 +341,7 @@ if TYPE_CHECKING:
         ToolValidationError,
         validate_run_transition,
     )
+    from looplet.untrusted_boundary import UntrustedBoundaryHook
 
 _EXPORT_MODULES: dict[str, tuple[str, ...]] = {
     "looplet.approval": ("ApprovalHook",),
@@ -497,7 +509,12 @@ _EXPORT_MODULES: dict[str, tuple[str, ...]] = {
         "RewriteThread",
         "Stop",
     ),
-    "looplet.limits": ("BudgetWarningHook", "PerToolLimitHook", "ToolCallBudgetHook"),
+    "looplet.limits": (
+        "BudgetWarningHook",
+        "PerToolLimitHook",
+        "SettlementHook",
+        "ToolCallBudgetHook",
+    ),
     "looplet.loop": (
         "DomainAdapter",
         "LoopConfig",
@@ -519,10 +536,13 @@ _EXPORT_MODULES: dict[str, tuple[str, ...]] = {
         "supports_native_tools",
     ),
     "looplet.permissions": (
+        "DecodedShellCommand",
         "PermissionDecision",
         "PermissionEngine",
         "PermissionHook",
         "PermissionRule",
+        "decode_shell_commands",
+        "shell_argv_matcher",
     ),
     "looplet.presets": (
         "AgentPreset",
@@ -533,7 +553,9 @@ _EXPORT_MODULES: dict[str, tuple[str, ...]] = {
     ),
     "looplet.prompts": ("preview_prompt",),
     "looplet.provenance": (
+        "OutputQuoteVerification",
         "ProvenanceSink",
+        "ToolOutputProvenanceHook",
         "TrajectoryRecorder",
         "async_replay_loop",
         "load_model_attempts",
@@ -541,6 +563,8 @@ _EXPORT_MODULES: dict[str, tuple[str, ...]] = {
         "load_trajectory",
         "replay_loop",
     ),
+    "looplet.steering": ("SteeringHook", "SteeringQueue"),
+    "looplet.untrusted_boundary": ("UntrustedBoundaryHook",),
     "looplet.resilient": ("AsyncResilientBackend", "ResilientBackend", "RetryExhausted"),
     "looplet.result_store": ("FileToolResultStore",),
     "looplet.run_records": ("ArtifactRef", "RunEvent", "RunRecord", "event_from_payload"),
@@ -766,10 +790,13 @@ __all__ = [
     "AgentsMdMemorySource",
     # ── APPROVAL / PERMISSIONS ──────────────────────────────────
     "ApprovalHook",
+    "DecodedShellCommand",
     "PermissionEngine",
     "PermissionHook",
     "PermissionRule",
     "PermissionDecision",
+    "decode_shell_commands",
+    "shell_argv_matcher",
     # ── CHECKPOINTS ─────────────────────────────────────────────
     "Checkpoint",
     "CheckpointHook",
@@ -781,6 +808,8 @@ __all__ = [
     "UncertainToolEffect",
     "resume_loop_state",
     # ── OBSERVABILITY ───────────────────────────────────────────
+    "OutputQuoteVerification",
+    "ToolOutputProvenanceHook",
     "TrajectoryRecorder",
     "ProvenanceSink",
     "load_model_attempts",
@@ -865,6 +894,10 @@ __all__ = [
     "tool_call_fingerprint",
     "result_fingerprint",
     "result_size_fingerprint",
+    "SettlementHook",
+    "SteeringHook",
+    "SteeringQueue",
+    "UntrustedBoundaryHook",
     "PerToolLimitHook",
     "BudgetWarningHook",
     # ── ADVANCED (power users import from submodules directly) ──

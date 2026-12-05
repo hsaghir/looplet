@@ -1643,6 +1643,11 @@ def main(argv: list[str] | None = None) -> int:
 
     _add_spec(sub)
 
+    # ── ops subcommands (``ps``, ``strace``) ──
+    from looplet.cli.ops_commands import add_subparsers as _add_ops  # noqa: PLC0415
+
+    _add_ops(sub)
+
     args = parser.parse_args(argv)
 
     if args.command in {"describe", "blueprint"}:

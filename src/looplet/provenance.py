@@ -129,7 +129,9 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "LARGE_RESULT_BLOB_BYTES",
     "LLMCall",
+    "OutputQuoteVerification",
     "TRACE_EVENT_SCHEMA",
+    "ToolOutputProvenanceHook",
     "load_model_attempts",
     "load_trace_events",
     "load_trajectory",
@@ -2676,3 +2678,206 @@ class ProvenanceSink:
                 trace_root=self._dir,
             )
             self._trace_stream.reset(self._dir)
+
+
+# ── Verbatim tool-output provenance verification ────────────────────
+
+
+@dataclass(frozen=True)
+class OutputQuoteVerification:
+    """Result of checking a cited quote against recorded tool outputs."""
+
+    verified: bool
+    reason: str
+    matched_step: int | None = None
+    matched_tool: str | None = None
+    echoed_from_input: bool = False
+
+
+def _extract_strings(value: Any, *, depth: int = 0) -> list[str]:
+    if depth >= 6 or value is None:
+        return []
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, dict):
+        out: list[str] = []
+        for k, v in value.items():
+            if isinstance(k, str) and k.startswith("__"):
+                continue
+            out.extend(_extract_strings(v, depth=depth + 1))
+        return out
+    if isinstance(value, (list, tuple)):
+        out = []
+        for item in value:
+            out.extend(_extract_strings(item, depth=depth + 1))
+        return out
+    return [str(value)]
+
+
+def _render_tool_output_text(tool_result: Any) -> str:
+    parts: list[str] = []
+    data = getattr(tool_result, "data", None)
+    if data is not None:
+        if isinstance(data, str):
+            parts.append(data)
+        else:
+            parts.extend(_extract_strings(data))
+            try:
+                parts.append(json.dumps(data, ensure_ascii=False, default=str))
+            except (TypeError, ValueError):
+                parts.append(str(data))
+    error = getattr(tool_result, "error", None)
+    if isinstance(error, str) and error:
+        parts.append(error)
+    return "\n".join(parts)
+
+
+class ToolOutputProvenanceHook:
+    """Record tool call inputs and outputs to verify verbatim evidence quotes.
+
+    Prevents an agent from citing fabricated observations or paraphrased
+    claims as verified tool evidence, and detects quotes that were merely
+    echoed from an earlier tool input (e.g. ``echo``/heredoc/file write).
+    """
+
+    def __init__(
+        self,
+        *,
+        excluded_tools: tuple[str, ...] | list[str] = (),
+        min_line_chars: int = 8,
+        max_lines: int = 20,
+    ) -> None:
+        if type(min_line_chars) is not int or min_line_chars < 1:
+            raise ValueError("min_line_chars must be a positive integer")
+        if type(max_lines) is not int or max_lines < 1:
+            raise ValueError("max_lines must be a positive integer")
+        self.excluded_tools: frozenset[str] = frozenset(str(t) for t in excluded_tools)
+        self.min_line_chars = min_line_chars
+        self.max_lines = max_lines
+        self._lock = Lock()
+        self._inputs: list[tuple[int, str]] = []
+        self._outputs: list[tuple[int, str, str, frozenset[str]]] = []
+
+    def to_config(self) -> dict[str, Any]:
+        return {
+            "excluded_tools": sorted(self.excluded_tools),
+            "min_line_chars": self.min_line_chars,
+            "max_lines": self.max_lines,
+        }
+
+    def provenance_config(self) -> dict[str, Any]:
+        return self.to_config()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._inputs.clear()
+            self._outputs.clear()
+
+    def pre_loop(self, state: Any, session_log: Any, context: Any) -> None:
+        del state, session_log, context
+        self.reset()
+
+    def pre_dispatch(
+        self,
+        state: Any,
+        session_log: Any,
+        tool_call: Any,
+        step_num: int,
+    ) -> None:
+        del state, session_log
+        tool_name = str(getattr(tool_call, "tool", ""))
+        if not tool_name or tool_name.startswith("__") or tool_name in self.excluded_tools:
+            return None
+        args = getattr(tool_call, "args", None)
+        if not args:
+            return None
+        joined = "\n".join(_extract_strings(args))
+        if joined:
+            with self._lock:
+                self._inputs.append((step_num, joined))
+        return None
+
+    def post_dispatch(
+        self,
+        state: Any,
+        session_log: Any,
+        tool_call: Any,
+        tool_result: Any,
+        step_num: int,
+    ) -> None:
+        del state, session_log
+        tool_name = str(getattr(tool_call, "tool", "") or getattr(tool_result, "tool", ""))
+        if not tool_name or tool_name.startswith("__") or tool_name in self.excluded_tools:
+            return None
+        text = _render_tool_output_text(tool_result)
+        if not text:
+            return None
+        lines = frozenset(line.strip() for line in text.splitlines() if line.strip())
+        with self._lock:
+            self._outputs.append((step_num, tool_name, text, lines))
+        return None
+
+    def verify_quote(self, quote: str) -> OutputQuoteVerification:
+        """Verify that every non-empty line in ``quote`` appears in one tool output."""
+        if not isinstance(quote, str) or not quote.strip():
+            return OutputQuoteVerification(verified=False, reason="evidence quote is empty")
+        lines: list[str] = []
+        seen: set[str] = set()
+        for raw in quote.splitlines():
+            trimmed = raw.strip()
+            if trimmed and trimmed not in seen:
+                seen.add(trimmed)
+                lines.append(trimmed)
+        if not lines:
+            return OutputQuoteVerification(verified=False, reason="evidence quote is empty")
+        if len(lines) > self.max_lines:
+            return OutputQuoteVerification(
+                verified=False,
+                reason=f"evidence quote exceeds max_lines={self.max_lines}",
+            )
+        substantive = [line for line in lines if len(line) >= self.min_line_chars]
+
+        with self._lock:
+            outputs = list(reversed(self._outputs))
+            inputs = list(self._inputs)
+
+        matched_step: int | None = None
+        matched_tool: str | None = None
+        for step_num, tool_name, text, exact_lines in outputs:
+            if not substantive and not all(line in exact_lines for line in lines):
+                continue
+            if all(
+                (line in text) if len(line) >= self.min_line_chars else (line in exact_lines)
+                for line in lines
+            ):
+                matched_step = step_num
+                matched_tool = tool_name
+                break
+
+        if matched_step is None:
+            return OutputQuoteVerification(
+                verified=False,
+                reason="quoted lines were not found in any recorded tool output",
+            )
+
+        check_lines = substantive or lines
+        echoed = any(
+            in_step <= matched_step and all(line in in_text for line in check_lines)
+            for in_step, in_text in inputs
+        )
+        if echoed:
+            return OutputQuoteVerification(
+                verified=False,
+                reason="quoted text appeared in an earlier tool input (echoed input is not an observation)",
+                matched_step=matched_step,
+                matched_tool=matched_tool,
+                echoed_from_input=True,
+            )
+
+        return OutputQuoteVerification(
+            verified=True,
+            reason="matched recorded tool output",
+            matched_step=matched_step,
+            matched_tool=matched_tool,
+            echoed_from_input=False,
+        )

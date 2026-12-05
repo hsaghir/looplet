@@ -177,6 +177,38 @@ def _build_recovery_hint(*, resources: dict[str, Any], **kwargs: Any) -> Any:
     return RecoveryHintHook(text=body, **kwargs)
 
 
+def _build_untrusted_boundary(*, resources: dict[str, Any], **kwargs: Any) -> Any:  # noqa: ARG001
+    from looplet.untrusted_boundary import UntrustedBoundaryHook  # noqa: PLC0415
+
+    return UntrustedBoundaryHook(**kwargs)
+
+
+def _build_settlement(*, resources: dict[str, Any], **kwargs: Any) -> Any:  # noqa: ARG001
+    from looplet.limits import SettlementHook  # noqa: PLC0415
+
+    return SettlementHook(**kwargs)
+
+
+def _build_steering(*, resources: dict[str, Any], **kwargs: Any) -> Any:
+    from looplet.steering import SteeringHook, SteeringQueue  # noqa: PLC0415
+
+    queue = kwargs.pop("queue", None) or resources.get("steering_queue")
+    if queue is None:
+        mode = kwargs.pop("mode", "one-at-a-time")
+        prefix = kwargs.pop("prefix", "[OPERATOR STEERING]")
+        queue = SteeringQueue(mode=mode, prefix=prefix)
+    else:
+        kwargs.pop("mode", None)
+        kwargs.pop("prefix", None)
+    return SteeringHook(queue=queue, **kwargs)
+
+
+def _build_output_provenance(*, resources: dict[str, Any], **kwargs: Any) -> Any:  # noqa: ARG001
+    from looplet.provenance import ToolOutputProvenanceHook  # noqa: PLC0415
+
+    return ToolOutputProvenanceHook(**kwargs)
+
+
 AVAILABLE: dict[str, Callable[..., Any]] = {
     "skill_activation": _build_skill_activation,
     "stagnation": _build_stagnation,
@@ -185,6 +217,10 @@ AVAILABLE: dict[str, Callable[..., Any]] = {
     "threshold_compact": _build_threshold_compact,
     "static_briefing": _build_static_briefing,
     "recovery_hint": _build_recovery_hint,
+    "untrusted_boundary": _build_untrusted_boundary,
+    "settlement": _build_settlement,
+    "steering": _build_steering,
+    "output_provenance": _build_output_provenance,
 }
 
 

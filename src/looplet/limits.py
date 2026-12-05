@@ -30,13 +30,16 @@ The module has zero third-party dependencies.
 
 from __future__ import annotations
 
+import math
+import time
 from collections import Counter
+from collections.abc import Iterable
 from typing import Any, Callable
 
 from looplet.hook_decision import HookDecision, Stop
 from looplet.types import ErrorKind, ToolCall, ToolError, ToolResult
 
-__all__ = ["PerToolLimitHook", "BudgetWarningHook", "ToolCallBudgetHook"]
+__all__ = ["PerToolLimitHook", "BudgetWarningHook", "ToolCallBudgetHook", "SettlementHook"]
 
 
 class ToolCallBudgetHook:
@@ -315,3 +318,206 @@ class BudgetWarningHook:
                     remaining_steps=remaining,
                 )
         return None
+
+
+class SettlementHook:
+    """Reserve final step/call/time headroom for persistence and terminal wrap-up.
+
+    When remaining steps, model calls, tokens, or wall-clock seconds enter the
+    configured reserve, :class:`SettlementHook` injects a wrap-up directive in
+    ``pre_prompt`` and blocks non-settlement tools in ``pre_dispatch`` so the
+    agent can commit final state and invoke a terminal tool cleanly before hard
+    termination.
+    """
+
+    def __init__(
+        self,
+        *,
+        reserve_steps: int = 1,
+        reserve_calls: int = 0,
+        reserve_tokens: int = 0,
+        reserve_seconds: float = 0.0,
+        allowed_tools: Iterable[str] = (),
+        blocked_tools: Iterable[str] | None = None,
+        message: str = (
+            "Budget or deadline reserve reached. Do not start new exploration or "
+            "side-effecting work; persist your findings and call the terminal tool now."
+        ),
+    ) -> None:
+        if type(reserve_steps) is not int or reserve_steps < 0:
+            raise ValueError("reserve_steps must be a nonnegative integer")
+        if type(reserve_calls) is not int or reserve_calls < 0:
+            raise ValueError("reserve_calls must be a nonnegative integer")
+        if type(reserve_tokens) is not int or reserve_tokens < 0:
+            raise ValueError("reserve_tokens must be a nonnegative integer")
+        if (
+            isinstance(reserve_seconds, bool)
+            or not isinstance(reserve_seconds, (int, float))
+            or not math.isfinite(reserve_seconds)
+            or reserve_seconds < 0
+        ):
+            raise ValueError("reserve_seconds must be a finite nonnegative number")
+        if not isinstance(message, str) or not message.strip():
+            raise ValueError("message must be a non-empty string")
+        self.reserve_steps = reserve_steps
+        self.reserve_calls = reserve_calls
+        self.reserve_tokens = reserve_tokens
+        self.reserve_seconds = float(reserve_seconds)
+        self.allowed_tools: frozenset[str] = frozenset(str(t) for t in allowed_tools)
+        self.blocked_tools: frozenset[str] | None = (
+            frozenset(str(t) for t in blocked_tools) if blocked_tools is not None else None
+        )
+        self.message = message.strip()
+        self._loop_ctx: Any = None
+        self._terminal_tools: frozenset[str] = frozenset({"done"})
+        self._settling = False
+
+    @property
+    def is_settling(self) -> bool:
+        return self._settling
+
+    def to_config(self) -> dict[str, Any]:
+        cfg: dict[str, Any] = {
+            "reserve_steps": self.reserve_steps,
+            "reserve_calls": self.reserve_calls,
+            "reserve_tokens": self.reserve_tokens,
+            "reserve_seconds": self.reserve_seconds,
+            "allowed_tools": sorted(self.allowed_tools),
+            "message": self.message,
+        }
+        if self.blocked_tools is not None:
+            cfg["blocked_tools"] = sorted(self.blocked_tools)
+        return cfg
+
+    def provenance_config(self) -> dict[str, Any]:
+        return self.to_config()
+
+    def bind(self, loop_ctx: Any) -> None:
+        self._loop_ctx = loop_ctx
+        config = getattr(loop_ctx, "config", None)
+        if config is not None:
+            names = {
+                getattr(config, "done_tool", "done"),
+                *(getattr(config, "done_tools", ()) or ()),
+            }
+            self._terminal_tools = frozenset(str(n) for n in names if n)
+
+    def pre_loop(self, state: Any, session_log: Any, context: Any) -> None:
+        del state, session_log, context
+        self._settling = False
+
+    def _should_settle(self, state: Any) -> bool:
+        if self._settling:
+            return True
+
+        remaining_steps = getattr(state, "budget_remaining", None)
+        if (
+            self.reserve_steps > 0
+            and type(remaining_steps) is int
+            and remaining_steps <= self.reserve_steps
+        ):
+            self._settling = True
+            return True
+
+        config = getattr(self._loop_ctx, "config", None) if self._loop_ctx is not None else None
+        budget = getattr(config, "resource_budget", None) if config is not None else None
+        if budget is not None:
+            rem_calls = getattr(budget, "remaining", None)
+            if (
+                self.reserve_calls > 0
+                and type(rem_calls) is int
+                and rem_calls <= self.reserve_calls
+            ):
+                self._settling = True
+                return True
+            max_toks = getattr(budget, "max_tokens", None)
+            tot_toks = getattr(budget, "total_tokens", None)
+            if (
+                self.reserve_tokens > 0
+                and type(max_toks) is int
+                and type(tot_toks) is int
+                and (max_toks - tot_toks) <= self.reserve_tokens
+            ):
+                self._settling = True
+                return True
+            deadline = getattr(budget, "deadline", None)
+            if (
+                self.reserve_seconds > 0
+                and isinstance(deadline, (int, float))
+                and (float(deadline) - time.monotonic()) <= self.reserve_seconds
+            ):
+                self._settling = True
+                return True
+
+        if self.reserve_calls > 0:
+            meta = getattr(state, "metadata", None)
+            if isinstance(meta, dict):
+                turns = meta.get("looplet_assistant_turns")
+                if isinstance(turns, dict):
+                    max_calls = turns.get("max_model_calls")
+                    used_calls = turns.get("model_calls")
+                    if (
+                        type(max_calls) is int
+                        and type(used_calls) is int
+                        and (max_calls - used_calls) <= self.reserve_calls
+                    ):
+                        self._settling = True
+                        return True
+
+        if self.reserve_seconds > 0:
+            envelope = (
+                getattr(self._loop_ctx, "run_envelope", None)
+                if self._loop_ctx is not None
+                else getattr(state, "run_envelope", None)
+            )
+            deadline_at = getattr(envelope, "deadline_at", None)
+            if (
+                isinstance(deadline_at, (int, float))
+                and (float(deadline_at) - time.time()) <= self.reserve_seconds
+            ):
+                self._settling = True
+                return True
+
+        return False
+
+    def _is_tool_permitted(self, tool_name: str) -> bool:
+        if not tool_name or tool_name.startswith("__") or tool_name in self._terminal_tools:
+            return True
+        if self.blocked_tools is not None:
+            return tool_name not in self.blocked_tools
+        return tool_name in self.allowed_tools
+
+    def pre_prompt(
+        self,
+        state: Any,
+        session_log: Any,
+        context: Any,
+        step_num: int,
+    ) -> str | None:
+        del session_log, context, step_num
+        if not self._should_settle(state):
+            return None
+        permitted = sorted(self._terminal_tools | self.allowed_tools)
+        if self.blocked_tools is not None:
+            return (
+                f"[SETTLEMENT RESERVE] {self.message} (blocked tools: {sorted(self.blocked_tools)})"
+            )
+        return f"[SETTLEMENT RESERVE] {self.message} (permitted tools: {permitted})"
+
+    def pre_dispatch(
+        self,
+        state: Any,
+        session_log: Any,
+        tool_call: ToolCall,
+        step_num: int,
+    ) -> HookDecision | None:
+        del session_log, step_num
+        if not self._should_settle(state):
+            return None
+        tool_name = getattr(tool_call, "tool", "")
+        if self._is_tool_permitted(tool_name):
+            return None
+        return HookDecision(
+            permission="deny",
+            block=f"[Settlement reserve] Tool '{tool_name}' is disabled during wrap-up. {self.message}",
+        )

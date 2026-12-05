@@ -120,14 +120,50 @@ class SteeringQueue:
 
 @dataclass
 class SteeringHook:
-    """Hook that drains a :class:`SteeringQueue` in ``pre_prompt``.
+    """Hook that drains a :class:`SteeringQueue` in ``pre_prompt`` (and optionally ``pre_dispatch``).
 
     Install via the ``hooks=`` list on :func:`composable_loop`. The
     returned text is appended to the briefing section of the next
     prompt - the same channel used by ``InjectContext``.
+
+    When ``intercept_dispatch=True``, pending steering messages also block
+    pending tool calls in ``pre_dispatch`` so mid-turn course corrections take
+    effect before executing stale tool arguments.
     """
 
-    queue: SteeringQueue
+    queue: SteeringQueue | None = None
+    intercept_dispatch: bool = False
+    mode: DeliveryMode = "one-at-a-time"
+    prefix: str = "[OPERATOR STEERING]"
+    _active_turn_steer: str | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.queue is None:
+            self.queue = SteeringQueue(mode=self.mode, prefix=self.prefix)
+
+    def to_config(self) -> dict[str, Any]:
+        from looplet.refs import resource_ref_for  # noqa: PLC0415
+
+        assert self.queue is not None
+        ref = resource_ref_for(self.queue)
+        if ref:
+            return {
+                "queue": ref,
+                "intercept_dispatch": self.intercept_dispatch,
+            }
+        return {
+            "intercept_dispatch": self.intercept_dispatch,
+            "mode": self.queue.mode,
+            "prefix": self.queue.prefix,
+        }
+
+    def provenance_config(self) -> dict[str, Any]:
+        assert self.queue is not None
+        return {
+            "intercept_dispatch": self.intercept_dispatch,
+            "mode": self.queue.mode,
+            "prefix": self.queue.prefix,
+        }
 
     def pre_prompt(
         self,
@@ -136,4 +172,32 @@ class SteeringHook:
         context: Any,
         step_num: int,
     ) -> str | None:
+        assert self.queue is not None
+        self._active_turn_steer = None
         return self.queue.drain()
+
+    def pre_dispatch(
+        self,
+        state: Any,
+        session_log: Any,
+        tool_call: Any,
+        step_num: int,
+    ) -> Any:
+        del state, session_log, tool_call, step_num
+        assert self.queue is not None
+        if not self.intercept_dispatch:
+            return None
+        if self._active_turn_steer is None:
+            drained = self.queue.drain()
+            if not drained:
+                return None
+            self._active_turn_steer = drained
+        from looplet.hook_decision import HookDecision  # noqa: PLC0415
+
+        return HookDecision(
+            permission="deny",
+            block=(
+                f"{self._active_turn_steer}\n"
+                "(Tool execution cancelled before dispatch; follow this instruction on your next step.)"
+            ),
+        )

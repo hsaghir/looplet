@@ -17,6 +17,7 @@ import glob
 import inspect
 import json
 import logging
+import math
 import ntpath
 import os
 import tempfile
@@ -34,6 +35,49 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _DOCUMENT_SCHEMA = "looplet.checkpoint-documents.v1"
+
+
+def _reject_constant(value: str) -> Any:
+    raise ValueError(f"non-finite checkpoint value: {value}")
+
+
+def _clone_json_safe(value: Any) -> Any:
+    """Validate JSON-safety (no NaN/Inf, no non-JSON objects) and detach containers in one pass."""
+    t = type(value)
+    if value is None or t is str or t is int or t is bool:
+        return value
+    if t is float:
+        if not math.isfinite(value):
+            raise ValueError("checkpoint contains non-JSON-safe data")
+        return value
+    if t is dict:
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            tk = type(k)
+            if tk is str:
+                key = k
+            elif k is None:
+                key = "null"
+            elif k is True:
+                key = "true"
+            elif k is False:
+                key = "false"
+            elif tk is int:
+                key = str(k)
+            elif tk is float:
+                if not math.isfinite(k):
+                    raise ValueError("checkpoint contains non-JSON-safe data")
+                key = json.dumps(k)
+            else:
+                return json.loads(json.dumps(value, allow_nan=False))
+            out[key] = _clone_json_safe(v)
+        return out
+    if t is list or t is tuple:
+        return [_clone_json_safe(item) for item in value]
+    try:
+        return json.loads(json.dumps(value, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("checkpoint contains non-JSON-safe data") from exc
 
 
 class CheckpointIdentityError(ValueError):
@@ -315,12 +359,12 @@ class Checkpoint:
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-safe dictionary."""
         try:
-            return json.loads(json.dumps(self._payload(), allow_nan=False))
+            return _clone_json_safe(self._payload())
         except (TypeError, ValueError) as exc:
             raise ValueError("checkpoint contains non-JSON-safe data") from exc
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Checkpoint":
+    def from_dict(cls, data: dict[str, Any], *, _validated_json: bool = False) -> "Checkpoint":
         """Deserialize from a dictionary produced by to_dict()."""
         if not isinstance(data, dict):
             raise ValueError("checkpoint root must be a JSON object")
@@ -363,10 +407,11 @@ class Checkpoint:
             data.get("termination_reason"), str
         ):
             raise ValueError("checkpoint termination_reason must be a string or null")
-        try:
-            json.dumps(data, allow_nan=False)
-        except (TypeError, ValueError) as exc:
-            raise ValueError("checkpoint contains non-JSON-safe data") from exc
+        if not _validated_json:
+            try:
+                _clone_json_safe(data)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("checkpoint contains non-JSON-safe data") from exc
         return cls(
             step_number=data["step_number"],
             session_log_data=data.get("session_log_data", {}),
@@ -419,6 +464,17 @@ class FileCheckpointStore:
     def _serialize(self, checkpoint: Checkpoint) -> dict[str, Any]:
         return checkpoint.to_dict()
 
+    def _serialize_text(self, checkpoint: Checkpoint) -> str:
+        payload = (
+            checkpoint._payload()
+            if type(self)._serialize is FileCheckpointStore._serialize
+            else self._serialize(checkpoint)
+        )
+        try:
+            return json.dumps(payload, allow_nan=False, indent=2)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("checkpoint contains non-JSON-safe data") from exc
+
     def _read_existing(self, path: Path) -> Checkpoint:
         return self._read(path)
 
@@ -429,7 +485,7 @@ class FileCheckpointStore:
         return docs if docs is not None else CheckpointDocuments(self._dir)
 
     def _read(self, path: Path, *, summary_only: bool = False) -> Checkpoint:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
         if isinstance(data, dict) and data.get("schema") == _DOCUMENT_SCHEMA:
             if set(data) != {"schema", "root"}:
                 raise ValueError("invalid checkpoint document manifest")
@@ -452,11 +508,13 @@ class FileCheckpointStore:
                     "run_phase": None,
                     "termination_reason": None,
                 }
-            checkpoint = Checkpoint.from_dict(documents.load(data["root"], fields=fields))
+            checkpoint = Checkpoint.from_dict(
+                documents.load(data["root"], fields=fields), _validated_json=True
+            )
             if _checkpoint_summary(checkpoint) != documents.load(data["root"], summary_only=True):
                 raise ValueError("checkpoint summary does not match its payload")
             return checkpoint
-        return Checkpoint.from_dict(data)
+        return Checkpoint.from_dict(data, _validated_json=True)
 
     def _verify_records(self, path: Path, verified: set[str]) -> None:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -494,6 +552,7 @@ class FileCheckpointStore:
             or (isinstance(turns, dict) and turns.get("pending_model_call"))
             or safe_key.endswith(("_pending", "_done", "_terminal"))
         )
+        serialized_text = self._serialize_text(checkpoint)
         fd, temporary_name = tempfile.mkstemp(
             dir=self._dir,
             prefix=f".{safe_key}.",
@@ -502,7 +561,7 @@ class FileCheckpointStore:
         temporary = Path(temporary_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps(self._serialize(checkpoint), indent=2))
+                handle.write(serialized_text)
                 handle.flush()
                 if needs_fsync:
                     os.fsync(handle.fileno())
@@ -1207,7 +1266,7 @@ def branch_from_checkpoint(
     from uuid import uuid4  # noqa: PLC0415
 
     if isinstance(source, Checkpoint):
-        cp = Checkpoint.from_dict(source.to_dict())
+        cp = Checkpoint.from_dict(_clone_json_safe(source._payload()), _validated_json=True)
     else:
         loaded: Checkpoint | None = None
         if key is not None:
@@ -1224,7 +1283,7 @@ def branch_from_checkpoint(
                     loaded = candidate
         if loaded is None:
             raise FileNotFoundError("Checkpoint not found for branching")
-        cp = Checkpoint.from_dict(loaded.to_dict())
+        cp = Checkpoint.from_dict(_clone_json_safe(loaded._payload()), _validated_json=True)
 
     if cp.metadata.get("pending_calls"):
         raise UncertainToolEffect(cp.metadata["pending_calls"])

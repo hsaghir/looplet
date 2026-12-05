@@ -1449,3 +1449,44 @@ def test_corrupt_other_run_requires_explicit_identity_to_resume(
     selected = store.load_latest_for_resume(run_id=checkpoint.run_id)
     assert selected is not None and selected.run_id == checkpoint.run_id
     assert selected.step_number == checkpoint.step_number
+
+
+def test_checkpoint_single_pass_validation_rejects_nan_and_detaches_containers(
+    tmp_path: Path,
+) -> None:
+    nested = {"items": [1, 2], "tuple": (3, 4)}
+    cp = _make_checkpoint(step=1)
+    cp.domain_state = nested
+    detached = cp.to_dict()
+    nested["items"].append(99)
+    assert detached["domain_state"] == {"items": [1, 2], "tuple": [3, 4]}
+
+    for bad in (float("nan"), float("inf"), object()):
+        bad_cp = _make_checkpoint(step=1)
+        bad_cp.domain_state = {"bad": bad}
+        with pytest.raises(ValueError, match="non-JSON-safe"):
+            bad_cp.to_dict()
+        store = FileCheckpointStore(tmp_path)
+        with pytest.raises(ValueError, match="non-JSON-safe"):
+            store.save(bad_cp, "bad_step")
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    (tmp_path / "nan_step.json").write_text(
+        '{"step_number": 1, "domain_state": {"x": NaN}}', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        FileCheckpointStore(tmp_path).load("nan_step")
+
+
+def test_turn_drivers_module_exports_match_turn_engine() -> None:
+    from looplet import _turn_drivers, turn_engine
+
+    for symbol in (
+        "drive_turn_machine_sync",
+        "drive_turn_machine_async",
+        "execute_effect_sync",
+        "execute_effect_async",
+        "run_sync_gen",
+        "run_async_gen",
+    ):
+        assert getattr(turn_engine, symbol) is getattr(_turn_drivers, symbol)

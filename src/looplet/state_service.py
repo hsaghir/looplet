@@ -56,10 +56,11 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
-from looplet._jsonl_ipc import JsonlLineReader
+from looplet._jsonl_ipc import JsonlLineReader, is_socket_alive
 from looplet._jsonl_ipc import send_jsonl_line as _send_line
 from looplet.protocol_context import remaining_deadline
 from looplet.types import RunEnvelope
@@ -192,37 +193,47 @@ class StateServiceBase:
         srv.bind(path)
         srv.listen(16)
         srv.settimeout(0.5)
-        try:
-            while not self._stop.is_set():
-                try:
-                    conn, _ = srv.accept()
-                except socket.timeout:
-                    continue
-                if self._stop.is_set():
-                    conn.close()
-                    break
+        with ThreadPoolExecutor(max_workers=16, thread_name_prefix="looplet-ssp") as pool:
+            try:
+                while not self._stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    if self._stop.is_set():
+                        conn.close()
+                        break
+                    with self._connections_lock:
+                        self._connections.add(conn)
+                    try:
+                        pool.submit(self._serve_conn, conn)
+                    except RuntimeError:
+                        with self._connections_lock:
+                            self._connections.discard(conn)
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        break
+            finally:
+                srv.close()
                 with self._connections_lock:
-                    self._connections.add(conn)
-                threading.Thread(target=self._serve_conn, args=(conn,), daemon=True).start()
-        finally:
-            srv.close()
-            with self._connections_lock:
-                connections = list(self._connections)
-                self._connections.clear()
-            for conn in connections:
-                try:
-                    conn.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-            if os.path.exists(path):
-                try:
-                    os.unlink(path)
-                except OSError:  # pragma: no cover - best effort
-                    pass
+                    connections = list(self._connections)
+                    self._connections.clear()
+                for conn in connections:
+                    try:
+                        conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                if os.path.exists(path):
+                    try:
+                        os.unlink(path)
+                    except OSError:  # pragma: no cover - best effort
+                        pass
         return 0
 
     def _serve_conn(self, conn: socket.socket) -> None:
@@ -365,7 +376,12 @@ class StateServiceClient:
     ) -> tuple[socket.socket, _LineReader]:
         if self._closed:
             raise StateServiceError("state service client is closed")
-        if self._retired or self._sock.fileno() == -1:
+        needs_reconnect = (
+            self._retired or self._sock.fileno() == -1 or not is_socket_alive(self._sock)
+        )
+        if needs_reconnect:
+            if not self._retired:
+                self._retire_socket_locked()
             conn_timeout = (
                 min(self._connect_timeout, timeout_budget)
                 if timeout_budget is not None

@@ -76,10 +76,11 @@ import socket
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from looplet._jsonl_ipc import JsonlLineReader
+from looplet._jsonl_ipc import JsonlLineReader, is_socket_alive
 from looplet._jsonl_ipc import send_jsonl_line as _send_line
 from looplet.protocol_context import remaining_deadline
 from looplet.types import RunEnvelope
@@ -104,6 +105,10 @@ LLM_SOCKET_ENV_VAR = "LOOPLET_LLM_SOCKET"
 
 class ModelGatewayError(RuntimeError):
     """Raised when the model-gateway transport breaks or a call fails."""
+
+    def __init__(self, message: str, *, effect_unknown: bool = False) -> None:
+        super().__init__(message)
+        self.effect_unknown = effect_unknown
 
 
 class _LineReader(JsonlLineReader):
@@ -189,46 +194,56 @@ class ModelGatewayServer:
             finally:
                 probe.close()
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            srv.bind(socket_path)
-            srv.settimeout(0.5)
-            self._srv = srv
-            if self._stop.is_set():
-                return 0
-            srv.listen(16)
-            while not self._stop.is_set():
-                try:
-                    conn, _ = srv.accept()
-                except socket.timeout:
-                    continue
-                except OSError:  # pragma: no cover - socket closed on stop
-                    break
+        with ThreadPoolExecutor(max_workers=16, thread_name_prefix="looplet-mgp") as pool:
+            try:
+                srv.bind(socket_path)
+                srv.settimeout(0.5)
+                self._srv = srv
                 if self._stop.is_set():
-                    conn.close()
-                    break
+                    return 0
+                srv.listen(16)
+                while not self._stop.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:  # pragma: no cover - socket closed on stop
+                        break
+                    if self._stop.is_set():
+                        conn.close()
+                        break
+                    with self._connections_lock:
+                        self._connections.add(conn)
+                    try:
+                        pool.submit(self._serve_conn, conn)
+                    except RuntimeError:
+                        with self._connections_lock:
+                            self._connections.discard(conn)
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        break
+            finally:
+                srv.close()
+                self._srv = None
                 with self._connections_lock:
-                    self._connections.add(conn)
-                threading.Thread(target=self._serve_conn, args=(conn,), daemon=True).start()
-        finally:
-            srv.close()
-            self._srv = None
-            with self._connections_lock:
-                connections = list(self._connections)
-                self._connections.clear()
-            for conn in connections:
-                try:
-                    conn.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-            if os.path.exists(socket_path):
-                try:
-                    os.unlink(socket_path)
-                except OSError:  # pragma: no cover - best effort
-                    pass
+                    connections = list(self._connections)
+                    self._connections.clear()
+                for conn in connections:
+                    try:
+                        conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                if os.path.exists(socket_path):
+                    try:
+                        os.unlink(socket_path)
+                    except OSError:  # pragma: no cover - best effort
+                        pass
         return 0
 
     def stop(self) -> None:
@@ -378,7 +393,11 @@ class ModelGatewayClient:
         self._lock = threading.Lock()
         self._next_id = 0
         self._run_envelope = run_envelope
+        self._connect_timeout = connect_timeout
         self._rpc_timeout = rpc_timeout
+        self._max_message_bytes = max_message_bytes
+        self._closed = False
+        self._retired = False
         self._sock = self._connect(socket_path, connect_timeout)
         self._reader = _LineReader(self._sock, max_message_bytes=max_message_bytes)
         self.ready = False
@@ -423,70 +442,113 @@ class ModelGatewayClient:
     def socket_path(self) -> str:
         return self._path
 
+    def _retire_socket_locked(self) -> None:
+        self._retired = True
+        sock = getattr(self, "_sock", None)
+        sock_close = getattr(sock, "close", None)
+        if callable(sock_close):
+            try:
+                sock_close()
+            except OSError:  # pragma: no cover - best effort
+                pass
+
+    def _ensure_connected_locked(self, timeout_budget: float | None) -> tuple[Any, Any]:
+        if getattr(self, "_closed", False):
+            raise ModelGatewayError("model gateway client is closed")
+        sock = getattr(self, "_sock", None)
+        if getattr(self, "_path", None) is None:
+            return sock, self._reader
+        needs_reconnect = getattr(self, "_retired", False) or sock is None
+        if not needs_reconnect and isinstance(sock, socket.socket):
+            if not is_socket_alive(sock):
+                self._retire_socket_locked()
+                needs_reconnect = True
+        if needs_reconnect:
+            conn_timeout = getattr(self, "_connect_timeout", 10.0)
+            if timeout_budget is not None:
+                conn_timeout = min(conn_timeout, timeout_budget)
+            new_sock = self._connect(self._path, max(0.05, conn_timeout))
+            self._sock = new_sock
+            self._reader = _LineReader(
+                new_sock,
+                max_message_bytes=getattr(self, "_max_message_bytes", 32 * 1024 * 1024),
+            )
+            self._retired = False
+        return self._sock, self._reader
+
     def _rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             remaining = remaining_deadline(self._run_envelope)
             if remaining is not None and remaining <= 0:
                 raise ModelGatewayError("model gateway call exceeded run deadline")
-            if self._rpc_timeout is not None and remaining is not None:
-                effective_timeout: float | None = min(self._rpc_timeout, remaining)
+            rpc_timeout = getattr(self, "_rpc_timeout", None)
+            if rpc_timeout is not None and remaining is not None:
+                effective_timeout: float | None = min(rpc_timeout, remaining)
             else:
-                effective_timeout = remaining if remaining is not None else self._rpc_timeout
+                effective_timeout = remaining if remaining is not None else rpc_timeout
+            sock, reader = self._ensure_connected_locked(effective_timeout)
             self._next_id += 1
             rid = self._next_id
             now = time.monotonic() if effective_timeout is not None else 0.0
             deadline = now + effective_timeout if effective_timeout is not None else None
             run_deadline = now + remaining if remaining is not None else None
-            old_timeout = self._sock.gettimeout() if effective_timeout is not None else None
+            old_timeout = sock.gettimeout() if effective_timeout is not None else None
             if effective_timeout is not None:
-                self._sock.settimeout(
+                sock.settimeout(
                     min(old_timeout, effective_timeout)
                     if old_timeout is not None
                     else effective_timeout
                 )
             timed_out = False
+            sent = False
             try:
-                _send_line(self._sock, {"id": rid, "method": method, "params": params})
+                _send_line(sock, {"id": rid, "method": method, "params": params})
+                sent = True
                 line = (
-                    self._reader.readline(deadline=deadline)
+                    reader.readline(deadline=deadline)
                     if deadline is not None
-                    else self._reader.readline()
+                    else reader.readline()
                 )
             except socket.timeout as exc:
                 timed_out = True
                 if run_deadline is not None and time.monotonic() >= run_deadline:
-                    raise ModelGatewayError("model gateway call exceeded run deadline") from exc
-                raise ModelGatewayError(f"gateway transport failed: {exc}") from exc
+                    raise ModelGatewayError(
+                        "model gateway call exceeded run deadline", effect_unknown=sent
+                    ) from exc
+                raise ModelGatewayError(
+                    f"gateway transport failed: {exc}", effect_unknown=sent
+                ) from exc
             except OSError as exc:
-                raise ModelGatewayError(f"gateway transport failed: {exc}") from exc
+                self._retire_socket_locked()
+                raise ModelGatewayError(
+                    f"gateway transport failed: {exc}", effect_unknown=sent
+                ) from exc
             finally:
                 if timed_out:
-                    self.close()
-                elif effective_timeout is not None:
-                    self._sock.settimeout(old_timeout)
+                    self._retire_socket_locked()
+                elif effective_timeout is not None and getattr(self, "_sock", None) is sock:
+                    try:
+                        sock.settimeout(old_timeout)
+                    except OSError:
+                        pass
             if line is None:
-                close_fn = getattr(self, "close", None)
-                if callable(close_fn):
-                    close_fn()
-                raise ModelGatewayError("model gateway closed the connection")
+                self._retire_socket_locked()
+                raise ModelGatewayError("model gateway closed the connection", effect_unknown=sent)
             try:
                 parsed = json.loads(line)
             except json.JSONDecodeError as exc:  # pragma: no cover - defensive
-                close_fn = getattr(self, "close", None)
-                if callable(close_fn):
-                    close_fn()
-                raise ModelGatewayError(f"model gateway emitted non-JSON: {line!r}") from exc
-            if not isinstance(parsed, dict):  # pragma: no cover - defensive
-                close_fn = getattr(self, "close", None)
-                if callable(close_fn):
-                    close_fn()
-                raise ModelGatewayError("malformed model-gateway response")
-            if parsed.get("id") != rid:
-                close_fn = getattr(self, "close", None)
-                if callable(close_fn):
-                    close_fn()
+                self._retire_socket_locked()
                 raise ModelGatewayError(
-                    f"model gateway response id mismatch: expected {rid}, got {parsed.get('id')}"
+                    f"model gateway emitted non-JSON: {line!r}", effect_unknown=sent
+                ) from exc
+            if not isinstance(parsed, dict):  # pragma: no cover - defensive
+                self._retire_socket_locked()
+                raise ModelGatewayError("malformed model-gateway response", effect_unknown=sent)
+            if parsed.get("id") != rid:
+                self._retire_socket_locked()
+                raise ModelGatewayError(
+                    f"model gateway response id mismatch: expected {rid}, got {parsed.get('id')}",
+                    effect_unknown=sent,
                 )
             if parsed.get("error"):
                 raise ModelGatewayError(str(parsed["error"].get("message", "error")))
@@ -518,12 +580,8 @@ class ModelGatewayClient:
         self._run_envelope = envelope
 
     def close(self) -> None:
-        sock_close = getattr(self._sock, "close", None)
-        if callable(sock_close):
-            try:
-                sock_close()
-            except OSError:  # pragma: no cover - best effort
-                pass
+        self._closed = True
+        self._retire_socket_locked()
 
 
 # ── launcher / handle ─────────────────────────────────────────

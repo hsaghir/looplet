@@ -46,7 +46,12 @@ if TYPE_CHECKING:
         package_agent_factory_as_bundle,
         wrap_claude_skill_as_bundle,
     )
-    from looplet.budget import ContextBudget, RequestTokenBudget, ThresholdCompactHook
+    from looplet.budget import (
+        ContextBudget,
+        RequestTokenBudget,
+        ResourceBudget,
+        ThresholdCompactHook,
+    )
     from looplet.builtin_tools.tool_search import (
         DeferredToolViewHook,
         make_tool_search_tool,
@@ -91,6 +96,7 @@ if TYPE_CHECKING:
         FileCheckpointStore,
         UncertainToolEffect,
         branch_from_checkpoint,
+        prepare_resume,
         resume_loop_state,
     )
     from looplet.compact import (
@@ -250,7 +256,7 @@ if TYPE_CHECKING:
     from looplet.result_store import FileToolResultStore
     from looplet.run_records import ArtifactRef, RunEvent, RunRecord, event_from_payload
     from looplet.run_store import FileRunStore, MemoryRunStore, RunStore
-    from looplet.runtime import AgentRuntime, RunHandle
+    from looplet.runtime import AgentRuntime, ProcessSupervisor, RunHandle
     from looplet.session import SessionLog
     from looplet.skills import (
         FileSkillStore,
@@ -356,7 +362,12 @@ _EXPORT_MODULES: dict[str, tuple[str, ...]] = {
         "package_agent_factory_as_bundle",
         "wrap_claude_skill_as_bundle",
     ),
-    "looplet.budget": ("ContextBudget", "RequestTokenBudget", "ThresholdCompactHook"),
+    "looplet.budget": (
+        "ContextBudget",
+        "RequestTokenBudget",
+        "ResourceBudget",
+        "ThresholdCompactHook",
+    ),
     "looplet.builtin_tools.tool_search": (
         "DeferredToolViewHook",
         "make_tool_search_tool",
@@ -401,6 +412,7 @@ _EXPORT_MODULES: dict[str, tuple[str, ...]] = {
         "FileCheckpointStore",
         "UncertainToolEffect",
         "branch_from_checkpoint",
+        "prepare_resume",
         "resume_loop_state",
     ),
     "looplet.compact": (
@@ -533,7 +545,7 @@ _EXPORT_MODULES: dict[str, tuple[str, ...]] = {
     "looplet.result_store": ("FileToolResultStore",),
     "looplet.run_records": ("ArtifactRef", "RunEvent", "RunRecord", "event_from_payload"),
     "looplet.run_store": ("FileRunStore", "MemoryRunStore", "RunStore"),
-    "looplet.runtime": ("AgentRuntime", "RunHandle"),
+    "looplet.runtime": ("AgentRuntime", "ProcessSupervisor", "RunHandle"),
     "looplet.session": ("SessionLog",),
     "looplet.skills": (
         "FileSkillStore",
@@ -746,6 +758,7 @@ __all__ = [
     "run_compact",
     "ContextBudget",
     "RequestTokenBudget",
+    "ResourceBudget",
     "ThresholdCompactHook",
     "CachePolicy",
     "StaticMemorySource",
@@ -891,6 +904,7 @@ __all__ = [
     "FileRunStore",
     "ExecutionSession",
     "AgentRuntime",
+    "ProcessSupervisor",
     "RunHandle",
     "AsyncResilientBackend",
     "ToolCancelledError",
@@ -911,6 +925,7 @@ __all__ = [
     "AsyncGeminiStreamingBackend",
     "ContentBlock",
     "MessageRole",
+    "prepare_resume",
     "branch_from_checkpoint",
     "DeferredToolViewHook",
     "make_tool_search_tool",

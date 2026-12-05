@@ -612,6 +612,9 @@ class LoopConfig:
     max_assistant_turns: int | None = field(default=None, kw_only=True)
     """Optional limit on consecutive assistant-only turns. No implicit default applies."""
 
+    resource_budget: Any | None = field(default=None, kw_only=True)
+    """Optional shared ``ResourceBudget`` or ``SharedModelBudget`` enforced across turns."""
+
     # Domain-specific callables - injected by the agent
 
     build_briefing: Callable[..., str] | None = None

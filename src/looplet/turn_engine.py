@@ -143,6 +143,8 @@ def resolve_turn_llm(
     is_replay = _has_replay_backend(llm) if replaying is None else replaying
     if config is not None and config.router is not None and not is_replay:
         selected = config.router.select(purpose="reasoning")
+        if getattr(config, "resource_budget", None) is not None:
+            selected = config.resource_budget.wrap(selected)
         recorder = _recording_backend(llm)
         if recorder is not None:
             selected = recorder.for_backend(selected)
@@ -2384,6 +2386,27 @@ def run_turn_machine(
     post_dispatch_parts: list[str] = [
         d.additional_context for d in session_start_decisions if d.additional_context
     ]
+    if resumed is not None and isinstance(resumed.get("metadata"), dict):
+        raw_inputs = resumed["metadata"].get("resume_inputs")
+        if not isinstance(raw_inputs, list):
+            single_input = resumed["metadata"].get("resume_input")
+            raw_inputs = [single_input] if isinstance(single_input, dict) else []
+        if raw_inputs:
+            import json as _json  # noqa: PLC0415
+
+            for item in raw_inputs:
+                if not isinstance(item, dict):
+                    continue
+                kind = item.get("kind")
+                payload = item.get("decision" if kind == "approval" else "payload")
+                rendered = (
+                    payload if isinstance(payload, str) else _json.dumps(payload, sort_keys=True)
+                )
+                label = "Host approval resolution" if kind == "approval" else "Host input event"
+                post_dispatch_parts.append(f"[{label}]: {rendered}")
+            if isinstance(getattr(state, "metadata", None), dict):
+                state.metadata["resume_input"] = raw_inputs[-1]
+                state.metadata["resume_inputs"] = list(raw_inputs)
     llm_calls = 0
     usage_calls = 0
     done = False

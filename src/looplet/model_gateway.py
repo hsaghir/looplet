@@ -142,8 +142,9 @@ class ModelGatewayServer:
     may not be re-entrant.
     """
 
-    def __init__(self, backend: Any = None) -> None:
+    def __init__(self, backend: Any = None, *, budget: Any = None) -> None:
         self._backend = backend
+        self._budget = budget
         self._backend_loop: asyncio.AbstractEventLoop | None = None
         self.set_backend(backend)
         self._loop_context: Any = None
@@ -153,6 +154,10 @@ class ModelGatewayServer:
         self._run_envelope: RunEnvelope | None = None
         self._connections: set[socket.socket] = set()
         self._connections_lock = threading.Lock()
+
+    def set_budget(self, budget: Any) -> None:
+        """Bind a shared resource or model budget enforced on gateway calls."""
+        self._budget = budget
 
     @property
     def backend(self) -> Any:
@@ -339,26 +344,37 @@ class ModelGatewayServer:
             backend = self._loop_context.llm if self._loop_context is not None else self._backend
             if backend is None:
                 raise ModelGatewayError("no LLM backend is bound")
+            if self._budget is not None:
+                backend = self._budget.wrap(backend)
             method = getattr(backend, "generate_with_tools" if native_tools else "generate", None)
             if not callable(method):
                 raise ModelGatewayError(
                     "bound backend does not support the requested generation mode"
                 )
-            out = method(prompt, **kwargs)
-            if inspect.isawaitable(out):
+            try:
+                out = method(prompt, **kwargs)
+                if inspect.isawaitable(out):
 
-                async def resolve(value: Any) -> Any:
-                    return await value
+                    async def resolve(value: Any) -> Any:
+                        return await value
 
-                if self._backend_loop is not None and self._backend_loop.is_running():
-                    future = asyncio.run_coroutine_threadsafe(resolve(out), self._backend_loop)
-                    try:
-                        out = future.result(timeout=remaining)
-                    except TimeoutError as exc:
-                        future.cancel()
-                        raise ModelGatewayError("model gateway call exceeded run deadline") from exc
-                else:
-                    out = asyncio.run(resolve(out))
+                    if self._backend_loop is not None and self._backend_loop.is_running():
+                        future = asyncio.run_coroutine_threadsafe(resolve(out), self._backend_loop)
+                        try:
+                            out = future.result(timeout=remaining)
+                        except TimeoutError as exc:
+                            future.cancel()
+                            raise ModelGatewayError(
+                                "model gateway call exceeded run deadline"
+                            ) from exc
+                    else:
+                        out = asyncio.run(resolve(out))
+            except ModelGatewayError:
+                raise
+            except Exception as exc:
+                if type(exc).__name__ == "ChildRunLimitExceeded":
+                    raise ModelGatewayError(str(exc)) from exc
+                raise
         if native_tools:
             if not isinstance(out, list) or not all(isinstance(block, dict) for block in out):
                 raise ModelGatewayError("native tool generation did not return content blocks")
@@ -612,7 +628,13 @@ class ModelGatewayHandle:
         self._env_restore = env_restore
 
     @classmethod
-    def start(cls, *, backend: Any = None, export_env: bool = True) -> "ModelGatewayHandle":
+    def start(
+        cls,
+        *,
+        backend: Any = None,
+        export_env: bool = True,
+        budget: Any = None,
+    ) -> "ModelGatewayHandle":
         """Allocate a socket, start the host server thread, export the env var.
 
         Args:
@@ -620,12 +642,14 @@ class ModelGatewayHandle:
                 later at run time).
             export_env: When true (default), set ``LOOPLET_LLM_SOCKET`` in
                 ``os.environ`` so subsequently-spawned children inherit it.
+            budget: Optional shared ``ResourceBudget`` or ``SharedModelBudget``
+                enforced across gateway requests.
         """
         if not hasattr(socket, "AF_UNIX"):  # pragma: no cover - non-POSIX
             raise ModelGatewayError("model gateway requires AF_UNIX sockets")
         socket_dir = tempfile.mkdtemp(prefix="looplet-llm-")
         socket_path = os.path.join(socket_dir, "gateway.sock")
-        server = ModelGatewayServer(backend=backend)
+        server = ModelGatewayServer(backend=backend, budget=budget)
         thread = threading.Thread(target=server.serve, args=(socket_path,), daemon=True)
         thread.start()
         # Wait briefly for the socket to appear so children that spawn
@@ -676,6 +700,10 @@ class ModelGatewayHandle:
         """Bind the live LLM backend the gateway exposes to its clients."""
         self.server.set_backend(backend)
 
+    def set_budget(self, budget: Any) -> None:
+        """Bind a shared resource or model budget enforced on gateway calls."""
+        self.server.set_budget(budget)
+
     def bind(self, loop_context: Any) -> None:
         """Use the loop's admitted backend for tool-internal requests."""
         self.server._loop_context = loop_context
@@ -711,6 +739,12 @@ class ModelGatewayHandle:
                     os.unlink(p)
             except OSError:  # pragma: no cover - best effort
                 pass
+
+    def __enter__(self) -> "ModelGatewayHandle":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()
 
 
 def _pkg_parent() -> str:  # pragma: no cover - parity helper with SSP

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import concurrent.futures
 import copy
 import threading
@@ -16,7 +17,7 @@ from uuid import uuid4
 
 from looplet._storage import DiskBackedList
 from looplet.artifact_compat import ARTIFACT_SCHEMA, ARTIFACT_VERSION
-from looplet.checkpoint import Checkpoint, _capture_checkpoint, _run_persistence
+from looplet.checkpoint import Checkpoint, _capture_checkpoint, _run_persistence, prepare_resume
 from looplet.events import EventPayload
 from looplet.execution_session import ExecutionSession
 from looplet.presets import AgentPreset, ShutdownReport
@@ -24,7 +25,94 @@ from looplet.run_records import ArtifactRef, RunEvent, event_from_payload
 from looplet.run_store import RunStore
 from looplet.types import CancelToken, RunEnvelope, RunPhase, RunResult, RunStatus
 
-__all__ = ["AgentRuntime", "RunHandle"]
+__all__ = ["AgentRuntime", "ProcessSupervisor", "RunHandle"]
+
+
+class ProcessSupervisor:
+    """Thread-safe lifecycle supervisor for spawned protocol/sandbox handles.
+
+    Tracks closeable components (``MCPToolAdapter``, ``LEPHookAdapter``,
+    ``StateServiceHandle``, ``ModelGatewayHandle``, ``AgentPreset``, or any
+    object exposing ``close()``) and guarantees LIFO process-tree teardown on
+    ``close_all()`` or context exit.
+    """
+
+    def __init__(self, *, register_atexit: bool = False) -> None:
+        self._lock = threading.Lock()
+        self._components: list[tuple[str, Any]] = []
+        self._tracked_ids: set[int] = set()
+        self._closed = False
+        if register_atexit:
+            atexit.register(self.close_all)
+
+    def track(self, component: Any, *, label: str | None = None) -> Any:
+        """Register ``component`` for deterministic cleanup and return it."""
+        if component is None:
+            return None
+        with self._lock:
+            cid = id(component)
+            if cid not in self._tracked_ids:
+                self._tracked_ids.add(cid)
+                self._components.append((label or type(component).__name__, component))
+                self._closed = False
+        return component
+
+    def untrack(self, component: Any) -> None:
+        cid = id(component)
+        with self._lock:
+            if cid in self._tracked_ids:
+                self._tracked_ids.discard(cid)
+                self._components = [(lbl, c) for lbl, c in self._components if id(c) != cid]
+
+    def active_pids(self) -> tuple[int, ...]:
+        """Return OS PIDs of tracked subprocesses that are still running."""
+        with self._lock:
+            snapshot = [comp for _, comp in self._components]
+        pids: list[int] = []
+        seen: set[int] = set()
+
+        def _collect(obj: Any) -> None:
+            for attr in ("_proc", "proc", "process"):
+                proc = getattr(obj, attr, None)
+                poll = getattr(proc, "poll", None)
+                pid = getattr(proc, "pid", None)
+                if callable(poll) and isinstance(pid, int) and pid > 0 and poll() is None:
+                    if pid not in seen:
+                        seen.add(pid)
+                        pids.append(pid)
+            if isinstance(obj, AgentPreset):
+                for child in (*obj.mcp_adapters, *obj.hooks, *obj.state_service_handles):
+                    _collect(child)
+
+        for comp in snapshot:
+            _collect(comp)
+        return tuple(pids)
+
+    def close_all(self) -> ShutdownReport:
+        """Close all tracked components in LIFO order, collecting any errors."""
+        with self._lock:
+            items = list(reversed(self._components))
+            self._components.clear()
+            self._tracked_ids.clear()
+            self._closed = True
+        closed: list[str] = []
+        errors: list[str] = []
+        for label, comp in items:
+            closer = getattr(comp, "close", None)
+            if not callable(closer):
+                continue
+            try:
+                closer()
+                closed.append(label)
+            except Exception as exc:  # noqa: BLE001 - best-effort teardown across remaining children
+                errors.append(f"{label}: {type(exc).__name__}: {exc}")
+        return ShutdownReport(tuple(closed), tuple(errors))
+
+    def __enter__(self) -> "ProcessSupervisor":
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close_all()
 
 
 def _runtime_artifacts(result: RunResult) -> tuple[ArtifactRef, ...]:
@@ -390,6 +478,11 @@ class AgentRuntime:
         self._lock = threading.RLock()
         self._active_tokens: dict[str, CancelToken] = {}
         self._active_handles: dict[str, RunHandle] = {}
+        self.supervisor = ProcessSupervisor()
+
+    def track(self, component: Any, *, label: str | None = None) -> Any:
+        """Track an external protocol/sandbox handle for teardown with this runtime."""
+        return self.supervisor.track(component, label=label)
 
     @contextmanager
     def _execution(
@@ -619,6 +712,70 @@ class AgentRuntime:
         future.add_done_callback(finished)
         return handle
 
+    def resume(
+        self,
+        llm: Any,
+        source: Checkpoint | Any,
+        *,
+        key: str | None = None,
+        step_number: int | None = None,
+        source_run_id: str | None = None,
+        new_run_id: str | None = None,
+        approval_decision: dict[str, Any] | str | None = None,
+        input_event: dict[str, Any] | str | None = None,
+        inject_message: str | None = None,
+        max_steps: int | None = None,
+        task: Any = None,
+        extra_hooks: Iterable[Any] = (),
+    ) -> RunResult:
+        """Resume a suspended or stopped checkpoint with optional host wake-up input."""
+        resumed_cp = prepare_resume(
+            source,
+            key=key,
+            step_number=step_number,
+            source_run_id=source_run_id,
+            new_run_id=new_run_id,
+            approval_decision=approval_decision,
+            input_event=input_event,
+            inject_message=inject_message,
+            max_steps=max_steps,
+        )
+        if (
+            new_run_id is None
+            and self.store is not None
+            and resumed_cp.run_id is not None
+            and self.store.load(resumed_cp.run_id) is not None
+        ):
+            resumed_cp = prepare_resume(
+                source,
+                key=key,
+                step_number=step_number,
+                source_run_id=source_run_id,
+                new_run_id=self._new_envelope().run_id,
+                approval_decision=approval_decision,
+                input_event=input_event,
+                inject_message=inject_message,
+                max_steps=max_steps,
+            )
+        envelope = (
+            RunEnvelope.from_dict(resumed_cp.run_envelope)
+            if isinstance(resumed_cp.run_envelope, dict)
+            else self._new_envelope()
+        )
+        with self._lock:
+            self._ensure_open()
+            old_checkpoint = self.preset.config.initial_checkpoint
+            old_max_steps = self.preset.config.max_steps
+            self.preset.config.initial_checkpoint = resumed_cp
+            if max_steps is not None:
+                self.preset.config.max_steps = max_steps
+        try:
+            return self.run(llm, task=task, envelope=envelope, extra_hooks=extra_hooks)
+        finally:
+            with self._lock:
+                self.preset.config.initial_checkpoint = old_checkpoint
+                self.preset.config.max_steps = old_max_steps
+
     def close(self, *, timeout: float = 5.0) -> ShutdownReport:
         with self._lock:
             self._closed = True
@@ -639,10 +796,14 @@ class AgentRuntime:
             if self._active_tokens:
                 self._closed = False
                 return ShutdownReport(errors=("active runs did not stop before runtime close",))
-        report = self.preset.close()
+        sup_report = self.supervisor.close_all()
+        preset_report = self.preset.close()
         if self.session is not None:
             self.session.close()
-        return report
+        return ShutdownReport(
+            closed_components=preset_report.closed_components + sup_report.closed_components,
+            errors=preset_report.errors + sup_report.errors,
+        )
 
     def __enter__(self) -> "AgentRuntime":
         self._ensure_open()

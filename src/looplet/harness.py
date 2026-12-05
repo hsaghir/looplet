@@ -352,6 +352,17 @@ def _configure_harness_run(
     config = prepared.config
     resolved = resolve_harness(config, prepared.hooks)
     prepared.hooks = resolved.hooks
+    if getattr(config, "resource_budget", None) is not None:
+        from looplet.budget import _ResourceBudgetStopHook
+
+        budget = config.resource_budget
+        if prepared.llm is not None:
+            prepared.llm = budget.wrap(prepared.llm)
+        if not any(
+            isinstance(hook, _ResourceBudgetStopHook) and hook.budget is budget
+            for hook in prepared.hooks
+        ):
+            prepared.hooks.append(_ResourceBudgetStopHook(budget))
     if config.compact_service is None:
         prepared.compact_service = resolved.config.compact_service
     disabled = set(config.disabled_defaults)

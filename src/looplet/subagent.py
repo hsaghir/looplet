@@ -36,6 +36,7 @@ from looplet.backend_contract import (
     backend_request_policy,
     single_model_request,
 )
+from looplet.budget import ResourceBudget
 from looplet.capabilities import ExecutionPolicy
 from looplet.permissions import PermissionEngine, PermissionHook
 from looplet.types import CancelToken, RunEnvelope
@@ -49,6 +50,7 @@ __all__ = [
     "run_sub_loops_async",
     "clone_tools_excluding",
     "ChildRunPolicy",
+    "ResourceBudget",
     "SharedModelBudget",
     "ChildRunLimitExceeded",
     "ChildRunFailed",
@@ -61,6 +63,10 @@ logger = logging.getLogger(__name__)
 
 class ChildRunLimitExceeded(RuntimeError):
     """A child-run deadline, cancellation, or model allowance was exhausted."""
+
+    def __init__(self, message: str, *, termination_reason: str = "model_budget_exhausted") -> None:
+        super().__init__(message)
+        self.termination_reason = termination_reason
 
 
 class ChildRunFailed(RuntimeError):
@@ -192,7 +198,7 @@ class ChildRunPolicy:
     parent_id: str
     allowed_tools: frozenset[str] | None = None
     max_steps: int | None = None
-    model_budget: SharedModelBudget | None = None
+    model_budget: SharedModelBudget | ResourceBudget | None = None
     deadline: float | None = None
     cancel_token: CancelToken | None = None
     execution_policy: ExecutionPolicy | None = None
@@ -210,7 +216,7 @@ class _BudgetedBackend(BackendWrapper):
     def __init__(
         self,
         backend: Any,
-        budget: SharedModelBudget,
+        budget: SharedModelBudget | ResourceBudget,
         deadline: float | None,
         cancel_token: CancelToken | None,
     ) -> None:
@@ -220,12 +226,25 @@ class _BudgetedBackend(BackendWrapper):
         self.cancel_token = cancel_token
 
     @property
-    def request_budgets(self) -> tuple[SharedModelBudget, ...]:
+    def request_budgets(self) -> tuple[SharedModelBudget | ResourceBudget, ...]:
         inherited = getattr(self.backend, "request_budgets", ())
         return (self.budget, *(budget for budget in inherited if budget is not self.budget))
 
+    def _record_usage(self, response: Any) -> None:
+        record_fn = getattr(self.budget, "record_response", None)
+        if not callable(record_fn):
+            return
+        last_resp = getattr(self.backend, "last_response", None)
+        last_usage = getattr(self.backend, "last_usage", None)
+        last_model = getattr(self.backend, "last_model", None)
+        record_fn(
+            last_resp if last_resp is not None else response,
+            usage=last_usage,
+            model=last_model,
+        )
+
     @contextmanager
-    def _admit(self) -> Iterator[None]:
+    def _admit(self) -> Iterator[bool]:
         self.budget._check_constraints(deadline=self.deadline, cancel_token=self.cancel_token)
         policy = backend_request_policy(self.backend)
         if policy.manages_retries and not policy.supports_single_model_request:
@@ -235,10 +254,10 @@ class _BudgetedBackend(BackendWrapper):
             )
         if any(budget is self.budget for budget in getattr(self.backend, "request_budgets", ())):
             with single_model_request():
-                yield
+                yield False
         else:
             with self.budget.admit(deadline=self.deadline, cancel_token=self.cancel_token):
-                yield
+                yield True
 
     def __getattr__(self, name: str) -> Any:
         attribute = getattr(self.backend, name)
@@ -249,14 +268,17 @@ class _BudgetedBackend(BackendWrapper):
 
             @wraps(attribute)
             async def async_guarded(*args: Any, **kwargs: Any) -> Any:
-                with self._admit():
-                    return await attribute(*args, **kwargs)
+                with self._admit() as should_record:
+                    result = await attribute(*args, **kwargs)
+                if should_record:
+                    self._record_usage(result)
+                return result
 
             return async_guarded
 
         @wraps(attribute)
         def guarded(*args: Any, **kwargs: Any) -> Any:
-            with self._admit():
+            with self._admit() as should_record:
                 response = attribute(*args, **kwargs)
             if inspect.isawaitable(response):
 
@@ -266,20 +288,30 @@ class _BudgetedBackend(BackendWrapper):
                             deadline=self.deadline, cancel_token=self.cancel_token
                         )
                         with single_model_request():
-                            return await response
+                            awaited = await response
                     except BaseException:
                         if inspect.iscoroutine(response):
                             response.close()
                         raise
+                    if should_record:
+                        self._record_usage(awaited)
+                    return awaited
 
                 return finish_response()
+            if should_record:
+                self._record_usage(response)
             return response
 
         return guarded
 
 
 class _BudgetedRouter:
-    def __init__(self, router: Any, budget: SharedModelBudget, policy: ChildRunPolicy) -> None:
+    def __init__(
+        self,
+        router: Any,
+        budget: SharedModelBudget | ResourceBudget,
+        policy: ChildRunPolicy,
+    ) -> None:
         self._router = router
         self._budget = budget
         self._policy = policy
@@ -747,13 +779,13 @@ def _prepare_sub_loop(
         if policy.recovery_dir is not None and (not policy.recovery_version or not subagent_id):
             raise ValueError("child recovery requires a stable subagent_id and recovery_version")
         if policy.deadline is not None and time.monotonic() >= policy.deadline:
-            raise ChildRunLimitExceeded("child run deadline exceeded")
-        if (
-            policy.recovery_dir is None
-            and policy.model_budget is not None
-            and policy.model_budget.remaining <= 0
-        ):
-            raise ChildRunLimitExceeded("model call budget exhausted")
+            raise ChildRunLimitExceeded(
+                "child run deadline exceeded", termination_reason="deadline_exceeded"
+            )
+        if policy.recovery_dir is None and policy.model_budget is not None:
+            policy.model_budget._check_constraints(
+                deadline=policy.deadline, cancel_token=policy.cancel_token
+            )
 
     # Create minimal isolated state if not provided
     if state is None:
@@ -872,13 +904,10 @@ def _prepare_sub_loop(
         build_summary=build_summary,
     )
     _prepare_child_recovery(run)
-    if (
-        run.result is None
-        and policy is not None
-        and policy.model_budget is not None
-        and policy.model_budget.remaining <= 0
-    ):
-        raise ChildRunLimitExceeded("model call budget exhausted")
+    if run.result is None and policy is not None and policy.model_budget is not None:
+        policy.model_budget._check_constraints(
+            deadline=policy.deadline, cancel_token=policy.cancel_token
+        )
     return run
 
 
@@ -1231,8 +1260,17 @@ class _ChildBudgetStopHook:
             return HookDecision(stop="cancelled")
         if self.policy.deadline is not None and time.monotonic() >= self.policy.deadline:
             return HookDecision(stop="deadline_exceeded")
-        if self.policy.model_budget is not None and self.policy.model_budget.remaining <= 0:
-            return HookDecision(stop="model_budget_exhausted")
+        budget = self.policy.model_budget
+        if budget is not None:
+            exhausted_fn = getattr(budget, "exhausted_reason", None)
+            if callable(exhausted_fn):
+                reason = exhausted_fn(
+                    deadline=self.policy.deadline, cancel_token=self.policy.cancel_token
+                )
+                if reason is not None:
+                    return HookDecision(stop=str(reason))
+            elif budget.remaining is not None and budget.remaining <= 0:
+                return HookDecision(stop="model_budget_exhausted")
         return None
 
 

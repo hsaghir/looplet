@@ -1334,3 +1334,148 @@ def branch_from_checkpoint(
         cp.conversation_data = conv.serialize()
 
     return cp
+
+
+def _load_checkpoint_source(
+    source: Checkpoint | CheckpointStore,
+    *,
+    key: str | None = None,
+    step_number: int | None = None,
+    source_run_id: str | None = None,
+) -> Checkpoint:
+    if isinstance(source, Checkpoint):
+        return Checkpoint.from_dict(_clone_json_safe(source._payload()), _validated_json=True)
+    loaded: Checkpoint | None = None
+    if key is not None:
+        loaded = source.load(key, run_id=source_run_id)
+    elif step_number is not None:
+        loaded = source.load(f"step_{step_number}", run_id=source_run_id)
+        if loaded is None:
+            loaded = source.load(f"step_{step_number}_done", run_id=source_run_id)
+    else:
+        load_latest = getattr(source, "load_latest", None)
+        if callable(load_latest):
+            candidate = load_latest(run_id=source_run_id)
+            if isinstance(candidate, Checkpoint):
+                loaded = candidate
+    if loaded is None:
+        raise FileNotFoundError("Checkpoint not found for resume")
+    return Checkpoint.from_dict(_clone_json_safe(loaded._payload()), _validated_json=True)
+
+
+def prepare_resume(
+    source: Checkpoint | CheckpointStore,
+    *,
+    key: str | None = None,
+    step_number: int | None = None,
+    source_run_id: str | None = None,
+    new_run_id: str | None = None,
+    approval_decision: dict[str, Any] | str | None = None,
+    input_event: dict[str, Any] | str | None = None,
+    inject_message: str | None = None,
+    max_steps: int | None = None,
+) -> Checkpoint:
+    """Prepare a suspended or stopped checkpoint for clean continuation.
+
+    Unlike :func:`branch_from_checkpoint`, ``prepare_resume`` is intended for
+    continuing an interrupted/suspended run (for example after ``ApprovalHook``
+    stopped with ``waiting_for_approval`` or an external job/webhook paused the
+    run). Completed checkpoints must use :func:`branch_from_checkpoint`.
+    """
+    from uuid import uuid4  # noqa: PLC0415
+
+    cp = _load_checkpoint_source(
+        source, key=key, step_number=step_number, source_run_id=source_run_id
+    )
+    if cp.metadata.get("pending_calls"):
+        raise UncertainToolEffect(cp.metadata["pending_calls"])
+
+    from looplet.assistant_turns import TURN_STATE_KEY  # noqa: PLC0415
+
+    turns = cp.metadata.get(TURN_STATE_KEY, {})
+    if isinstance(turns, dict) and turns.get("pending_model_call"):
+        raise UncertainModelCall(
+            "Cannot resume from a checkpoint with an unacknowledged model call"
+        )
+    if cp.run_status == "completed":
+        raise ValueError("completed checkpoints cannot be resumed; use branch_from_checkpoint")
+
+    prior_run_id = cp.run_id or source_run_id
+    cp.metadata = dict(cp.metadata)
+    cp.metadata.pop("status", None)
+    cp.metadata.pop("accepted_terminal_tool", None)
+    cp.metadata["resumed_from_run_id"] = prior_run_id
+    cp.metadata["resumed_from_step"] = cp.step_number
+
+    if TURN_STATE_KEY in cp.metadata and isinstance(cp.metadata[TURN_STATE_KEY], dict):
+        cp.metadata[TURN_STATE_KEY] = dict(cp.metadata[TURN_STATE_KEY])
+        cp.metadata[TURN_STATE_KEY].pop("terminal_status", None)
+        if new_run_id is None and prior_run_id is not None:
+            new_run_id = uuid4().hex[:12]
+
+    if new_run_id is not None:
+        FileCheckpointStore._validate_run_id(new_run_id)
+        cp.run_envelope = {
+            **(cp.run_envelope or {}),
+            "run_id": new_run_id,
+            **({"parent_run_id": prior_run_id} if prior_run_id is not None else {}),
+        }
+
+    cp.run_status = "running"
+    cp.run_phase = "prompting"
+    cp.termination_reason = None
+
+    if max_steps is not None:
+        if type(max_steps) is not int or max_steps <= 0:
+            raise ValueError("max_steps must be a positive integer")
+        cfg = dict(cp.config_snapshot or {})
+        if "max_steps" in cfg and "budget_remaining" in cfg:
+            cfg["budget_remaining"] = max(0, cfg["budget_remaining"] + max_steps - cfg["max_steps"])
+        cfg["max_steps"] = max_steps
+        cp.config_snapshot = cfg
+
+    resume_messages: list[tuple[str, str]] = []
+    resume_inputs: list[dict[str, Any]] = []
+    if approval_decision is not None:
+        safe_decision = _clone_json_safe(approval_decision)
+        entry = {"kind": "approval", "decision": safe_decision}
+        resume_inputs.append(entry)
+        rendered = (
+            safe_decision
+            if isinstance(safe_decision, str)
+            else json.dumps(safe_decision, sort_keys=True)
+        )
+        resume_messages.append(("approval_resolution", f"[Host approval resolution]: {rendered}"))
+    if input_event is not None:
+        safe_event = _clone_json_safe(input_event)
+        entry = {"kind": "event", "payload": safe_event}
+        resume_inputs.append(entry)
+        rendered = (
+            safe_event if isinstance(safe_event, str) else json.dumps(safe_event, sort_keys=True)
+        )
+        resume_messages.append(("resume_input", f"[Host input event]: {rendered}"))
+    if resume_inputs:
+        cp.metadata["resume_input"] = resume_inputs[-1]
+        cp.metadata["resume_inputs"] = resume_inputs
+    if inject_message is not None and inject_message.strip():
+        resume_messages.append(("resume_steering", inject_message))
+
+    if resume_messages:
+        from looplet.conversation import Conversation, Message, MessageRole  # noqa: PLC0415
+
+        conv = (
+            Conversation.deserialize(cp.conversation_data)
+            if cp.conversation_data
+            else Conversation()
+        )
+        for kind, content in resume_messages:
+            conv.append(
+                Message(
+                    role=MessageRole.USER,
+                    content=content,
+                    metadata={"origin": "host", "kind": kind},
+                )
+            )
+        cp.conversation_data = conv.serialize()
+
+    return cp

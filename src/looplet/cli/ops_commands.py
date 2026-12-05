@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from datetime import datetime, timezone
@@ -42,11 +43,29 @@ def _discover_runs(root: Path) -> list[dict[str, Any]]:
             raw_result = run_json.get("result")
             result: dict[str, Any] = raw_result if isinstance(raw_result, dict) else {}
             raw_steps = result.get("steps")
-            steps: list[Any] = raw_steps if isinstance(raw_steps, list) else []
+            if isinstance(raw_steps, list):
+                step_count = len(raw_steps)
+            else:
+                step_count = 0
+                ev_file = entry / "events.jsonl"
+                if ev_file.is_file() and not ev_file.is_symlink():
+                    try:
+                        for raw_line in ev_file.read_text(encoding="utf-8").splitlines():
+                            stripped = raw_line.strip()
+                            if not stripped:
+                                continue
+                            ev = json.loads(stripped)
+                            if isinstance(ev, dict) and ev.get("kind") in {
+                                "post_tool_use",
+                                "post_tool_failure",
+                            }:
+                                step_count += 1
+                    except (OSError, json.JSONDecodeError):
+                        pass
             by_id[run_id] = {
                 "run_id": run_id,
                 "status": str(run_json.get("status") or "unknown"),
-                "steps": len(steps),
+                "steps": step_count,
                 "termination_reason": result.get("termination_reason") or "-",
                 "updated_at": float(run_json.get("updated_at") or entry.stat().st_mtime),
                 "path": str(entry),
@@ -74,10 +93,16 @@ def _discover_runs(root: Path) -> list[dict[str, Any]]:
                 )
                 raw_steps_list = traj.get("steps")
                 steps_list: list[Any] = raw_steps_list if isinstance(raw_steps_list, list) else []
+                raw_step_count = traj.get("step_count")
+                traj_steps = (
+                    raw_step_count
+                    if isinstance(raw_step_count, int) and not isinstance(raw_step_count, bool)
+                    else len(steps_list)
+                )
                 by_id[run_id] = {
                     "run_id": run_id,
                     "status": status,
-                    "steps": int(traj.get("step_count") or len(steps_list)),
+                    "steps": traj_steps,
                     "termination_reason": term,
                     "updated_at": float((tdir / "trajectory.json").stat().st_mtime),
                     "path": str(tdir),
@@ -215,10 +240,21 @@ def _format_event_line(idx: int, record: dict[str, Any], *, t0: float | None) ->
 
 
 def _cmd_strace(args: argparse.Namespace) -> int:
+    if not math.isfinite(args.poll_interval) or args.poll_interval <= 0:
+        print("error: --poll-interval must be finite and greater than zero", file=sys.stderr)
+        return 2
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout < 0):
+        print("error: --timeout must be finite and nonnegative", file=sys.stderr)
+        return 2
+    if args.max_events is not None and args.max_events < 0:
+        print("error: --max-events must be nonnegative", file=sys.stderr)
+        return 2
     stream_path = _resolve_event_stream(args.target, Path(args.root))
     if stream_path is None:
         print(f"error: no trace.jsonl or events.jsonl found for {args.target!r}", file=sys.stderr)
         return 1
+    if args.max_events == 0:
+        return 0
 
     idx = 0
     t0: float | None = None

@@ -146,6 +146,28 @@ def test_cli_ps_and_strace_over_run_store_and_trace_stream(tmp_path: Path, capsy
     lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
     assert [line["kind"] for line in lines] == ["session_start", "stop"]
 
+    # 5) `looplet ps` shows live running FileRunStore runs and honors --status/--limit/validation.
+    from looplet.run_records import RunEvent
+    from looplet.types import RunEnvelope
+
+    env_live = RunEnvelope(run_id="run-live-2")
+    store.create(env_live)
+    store.append_event(
+        RunEvent(envelope=env_live, sequence=0, timestamp=200.0, kind="post_tool_use")
+    )
+    assert cli_main(["ps", "--root", str(runs_root), "--status", "running", "--json"]) == 0
+    live_ps = json.loads(capsys.readouterr().out)
+    assert len(live_ps["runs"]) == 1
+    assert live_ps["runs"][0]["run_id"] == "run-live-2"
+    assert live_ps["runs"][0]["steps"] == 1
+
+    assert cli_main(["ps", "--root", str(runs_root), "--limit", "1", "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["runs"]) == 1
+
+    assert cli_main(["strace", "nonexistent-run", "--root", str(runs_root)]) == 1
+    assert cli_main(["strace", str(stream_file), "--poll-interval", "0"]) == 2
+    assert cli_main(["strace", str(stream_file), "--max-events", "0"]) == 0
+
 
 def test_e2e_portable_userspace_mcp_lep_ssp_mgp_budget_and_resume(
     tmp_path: Path, capsys: Any

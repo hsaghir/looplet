@@ -136,6 +136,7 @@ def serialize_harness(
             "restore_checkpoint_state",
             "execution_policy",
             "cache_policy",
+            "resource_budget",
         ):
             value = _getattr_present(config, key)
             if value is not _MISSING:

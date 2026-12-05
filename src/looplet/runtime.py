@@ -740,6 +740,23 @@ class AgentRuntime:
             inject_message=inject_message,
             max_steps=max_steps,
         )
+        if (
+            new_run_id is None
+            and self.store is not None
+            and resumed_cp.run_id is not None
+            and self.store.load(resumed_cp.run_id) is not None
+        ):
+            resumed_cp = prepare_resume(
+                source,
+                key=key,
+                step_number=step_number,
+                source_run_id=source_run_id,
+                new_run_id=self._new_envelope().run_id,
+                approval_decision=approval_decision,
+                input_event=input_event,
+                inject_message=inject_message,
+                max_steps=max_steps,
+            )
         envelope = (
             RunEnvelope.from_dict(resumed_cp.run_envelope)
             if isinstance(resumed_cp.run_envelope, dict)

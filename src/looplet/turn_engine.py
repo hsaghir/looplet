@@ -2387,17 +2387,26 @@ def run_turn_machine(
         d.additional_context for d in session_start_decisions if d.additional_context
     ]
     if resumed is not None and isinstance(resumed.get("metadata"), dict):
-        resume_input = resumed["metadata"].get("resume_input")
-        if isinstance(resume_input, dict):
+        raw_inputs = resumed["metadata"].get("resume_inputs")
+        if not isinstance(raw_inputs, list):
+            single_input = resumed["metadata"].get("resume_input")
+            raw_inputs = [single_input] if isinstance(single_input, dict) else []
+        if raw_inputs:
             import json as _json  # noqa: PLC0415
 
-            kind = resume_input.get("kind")
-            payload = resume_input.get("decision" if kind == "approval" else "payload")
-            rendered = payload if isinstance(payload, str) else _json.dumps(payload, sort_keys=True)
-            label = "Host approval resolution" if kind == "approval" else "Host input event"
-            post_dispatch_parts.append(f"[{label}]: {rendered}")
+            for item in raw_inputs:
+                if not isinstance(item, dict):
+                    continue
+                kind = item.get("kind")
+                payload = item.get("decision" if kind == "approval" else "payload")
+                rendered = (
+                    payload if isinstance(payload, str) else _json.dumps(payload, sort_keys=True)
+                )
+                label = "Host approval resolution" if kind == "approval" else "Host input event"
+                post_dispatch_parts.append(f"[{label}]: {rendered}")
             if isinstance(getattr(state, "metadata", None), dict):
-                state.metadata["resume_input"] = resume_input
+                state.metadata["resume_input"] = raw_inputs[-1]
+                state.metadata["resume_inputs"] = list(raw_inputs)
     llm_calls = 0
     usage_calls = 0
     done = False

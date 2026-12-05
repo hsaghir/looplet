@@ -256,6 +256,7 @@ def test_dogfood_agent_runtime_resume_with_input_event(tmp_path: Path) -> None:
         r2 = rt2.resume(
             MockLLMBackend(['{"tool":"done","args":{"summary":"resumed-ok"}}'], cycle=False),
             FileCheckpointStore(ckpt_dir),
+            approval_decision={"approved": True},
             input_event={"webhook": "build_passed", "build_id": 77},
             task="Wait then finish.",
         )
@@ -265,6 +266,67 @@ def test_dogfood_agent_runtime_resume_with_input_event(tmp_path: Path) -> None:
             "kind": "event",
             "payload": {"webhook": "build_passed", "build_id": 77},
         }
+        assert len(r2.metadata["resume_inputs"]) == 2
+
+
+def test_agent_runtime_resume_with_file_run_store_allocates_fresh_run_id(tmp_path: Path) -> None:
+    from looplet import DefaultState, FileRunStore
+    from looplet.types import RunEnvelope
+
+    runs_root = tmp_path / "runs"
+    store = FileRunStore(runs_root)
+    reg = BaseToolRegistry()
+    reg.register(
+        ToolSpec(
+            name="pause",
+            description="Pause for approval",
+            parameters={},
+            execute=lambda: {"needs_approval": True, "approval_description": "approve me"},
+        )
+    )
+    reg.register(
+        ToolSpec(
+            name="done",
+            description="Finish",
+            parameters={"summary": "str"},
+            execute=lambda summary="ok": {"summary": summary},
+        )
+    )
+    preset1 = AgentPreset(
+        config=LoopConfig(max_steps=4, use_native_tools=False),
+        hooks=[ApprovalHook()],
+        tools=reg,
+        state=DefaultState(max_steps=4),
+    )
+    with AgentRuntime(preset1, store=store, checkpoint_every_n_steps=1) as rt1:
+        r1 = rt1.run(
+            MockLLMBackend(['{"tool":"pause","args":{}}'], cycle=False),
+            task="Pause then resume.",
+            envelope=RunEnvelope(run_id="run-store-orig"),
+        )
+        assert r1.termination_reason == "waiting_for_approval"
+
+    cp = store.load_checkpoint("run-store-orig", "step_1")
+    assert cp is not None
+
+    preset2 = AgentPreset(
+        config=LoopConfig(max_steps=4, use_native_tools=False),
+        hooks=[],
+        tools=reg,
+        state=DefaultState(max_steps=4),
+    )
+    with AgentRuntime(preset2, store=store, checkpoint_every_n_steps=1) as rt2:
+        r2 = rt2.resume(
+            MockLLMBackend(['{"tool":"done","args":{"summary":"store-resumed"}}'], cycle=False),
+            cp,
+            approval_decision={"approved": True},
+            task="Pause then resume.",
+        )
+        assert r2.completed is True
+        assert r2.output == {"summary": "store-resumed"}
+        assert r2.run_envelope is not None
+        assert r2.run_envelope.run_id != "run-store-orig"
+        assert r2.run_envelope.parent_run_id == "run-store-orig"
 
 
 def test_process_supervisor_kills_all_children_and_process_groups_on_error(tmp_path: Path) -> None:

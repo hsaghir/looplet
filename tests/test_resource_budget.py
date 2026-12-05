@@ -275,3 +275,33 @@ def test_resource_budget_cancel_token_and_deadline_enforced() -> None:
     expired = ResourceBudget(deadline=time.monotonic() - 0.1)
     with pytest.raises(ChildRunLimitExceeded, match="deadline"):
         expired.charge()
+
+
+def test_resource_budget_pre_exhausted_loop_and_builtin_subagent_tool() -> None:
+    from looplet.builtin_tools.subagent import _execute as run_builtin_subagent
+    from looplet.types import ToolContext
+
+    exhausted = ResourceBudget(max_calls=0, model="m")
+    snap = exhausted.snapshot()
+    assert snap["calls_used"] == 0
+    assert snap["max_calls"] == 0
+    assert exhausted.provenance_config()["max_calls"] == 0
+
+    backend = _UsageBackend(
+        ['{"tool":"done","args":{"summary":"x"}}'], usage_per_call={"input": 1, "output": 1}
+    )
+    res = run_result(
+        backend,
+        "Should fail before calling model.",
+        _basic_tools(),
+        config=LoopConfig(max_steps=3, use_native_tools=False, resource_budget=exhausted),
+    )
+    assert res.termination_reason == "model_budget_exhausted"
+    assert backend.calls == 0
+
+    # Builtin subagent tool respects exhausted ResourceBudget cleanly without TypeError.
+    ctx = ToolContext(
+        metadata={"child_run_policy": ChildRunPolicy(parent_id="p1", model_budget=exhausted)}
+    )
+    out = run_builtin_subagent(ctx, workspace=".", task="inspect")
+    assert out == {"error": "model call budget exhausted"}

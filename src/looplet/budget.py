@@ -695,6 +695,15 @@ class ResourceBudget:
                 "remaining_seconds": remaining_s,
             }
 
+    def provenance_config(self) -> dict[str, Any]:
+        """Describe quota ceilings for harness snapshots without runtime spend."""
+        return {
+            "max_calls": self.max_calls,
+            "max_tokens": self.max_tokens,
+            "max_cost_usd": self.max_cost_usd,
+            "model": self.model or None,
+        }
+
     def checkpoint_state(self) -> dict[str, Any]:
         with self._lock:
             return {

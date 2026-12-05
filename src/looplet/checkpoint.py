@@ -1435,9 +1435,11 @@ def prepare_resume(
         cp.config_snapshot = cfg
 
     resume_messages: list[tuple[str, str]] = []
+    resume_inputs: list[dict[str, Any]] = []
     if approval_decision is not None:
         safe_decision = _clone_json_safe(approval_decision)
-        cp.metadata["resume_input"] = {"kind": "approval", "decision": safe_decision}
+        entry = {"kind": "approval", "decision": safe_decision}
+        resume_inputs.append(entry)
         rendered = (
             safe_decision
             if isinstance(safe_decision, str)
@@ -1446,11 +1448,15 @@ def prepare_resume(
         resume_messages.append(("approval_resolution", f"[Host approval resolution]: {rendered}"))
     if input_event is not None:
         safe_event = _clone_json_safe(input_event)
-        cp.metadata["resume_input"] = {"kind": "event", "payload": safe_event}
+        entry = {"kind": "event", "payload": safe_event}
+        resume_inputs.append(entry)
         rendered = (
             safe_event if isinstance(safe_event, str) else json.dumps(safe_event, sort_keys=True)
         )
         resume_messages.append(("resume_input", f"[Host input event]: {rendered}"))
+    if resume_inputs:
+        cp.metadata["resume_input"] = resume_inputs[-1]
+        cp.metadata["resume_inputs"] = resume_inputs
     if inject_message is not None and inject_message.strip():
         resume_messages.append(("resume_steering", inject_message))
 

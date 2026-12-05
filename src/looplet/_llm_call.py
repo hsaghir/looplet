@@ -291,7 +291,7 @@ def run_llm_call_machine(
                 return recovery.finish(
                     LLMResult(None, exc, native_requested=True, native_attempted=True)
                 )
-            if isinstance(exc, TerminalLLMError):
+            if isinstance(exc, TerminalLLMError) or type(exc).__name__ == "ChildRunLimitExceeded":
                 logger.warning("Backend stopped (not retrying): %s", exc)
                 return LLMResult(
                     None,

@@ -578,6 +578,10 @@ class AgentPreset:
                 if callable(setter):
                     setter(self.config.run_envelope)
             if self.model_gateway is not None:
+                if getattr(self.config, "resource_budget", None) is not None and callable(
+                    getattr(self.model_gateway, "set_budget", None)
+                ):
+                    self.model_gateway.set_budget(self.config.resource_budget)
                 self.model_gateway.set_backend(llm)
                 if callable(getattr(self.model_gateway, "bind", None)):
                     hooks.append(_ModelGatewayBinding(self.model_gateway))

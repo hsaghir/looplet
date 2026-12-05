@@ -91,12 +91,14 @@ def _execute(
                 return {"error": "child_run_policy must share the parent's cancellation token"}
         if policy.deadline is not None and time.monotonic() >= policy.deadline:
             return {"error": "child run deadline exceeded"}
-        if (
-            policy.recovery_dir is None
-            and policy.model_budget is not None
-            and policy.model_budget.remaining <= 0
-        ):
-            return {"error": "model call budget exhausted"}
+        if policy.recovery_dir is None and policy.model_budget is not None:
+            exhausted_fn = getattr(policy.model_budget, "exhausted_reason", None)
+            if callable(exhausted_fn):
+                reason = exhausted_fn(deadline=policy.deadline, cancel_token=policy.cancel_token)
+                if reason is not None:
+                    return {"error": "model call budget exhausted"}
+            elif policy.model_budget.remaining is not None and policy.model_budget.remaining <= 0:
+                return {"error": "model call budget exhausted"}
     recovery_key = (ctx.metadata or {}).get("child_run_key")
     subagent_id = None
     if policy is not None and policy.recovery_dir is not None:

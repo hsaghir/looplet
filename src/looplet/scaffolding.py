@@ -226,6 +226,11 @@ class LLMResult:
         """Preserve a terminal backend's reason without interpreting its message."""
         if isinstance(self.error, TerminalLLMError):
             return self.error.termination_reason
+        if type(self.error).__name__ == "ChildRunLimitExceeded":
+            reason = getattr(self.error, "termination_reason", None)
+            if isinstance(reason, str) and reason:
+                return reason
+            return "model_budget_exhausted"
         return "llm_error"
 
 
@@ -411,6 +416,7 @@ def _is_terminal_llm_error(error: Exception) -> bool:
     """Identify failures that repeating the same request cannot repair."""
     return (
         isinstance(error, (TerminalLLMError, NativeToolUnsupportedError))
+        or type(error).__name__ == "ChildRunLimitExceeded"
         or _is_prompt_too_long(error)
         or type(error).__name__ == "LLMResponsesExhausted"
     )

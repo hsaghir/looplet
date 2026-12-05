@@ -2142,11 +2142,16 @@ class BaseToolRegistry:
             call_ctx = ctxs[0] if ctxs else shared_ctx
             return [_run(c, call_ctx) for c in calls]
         worker_count = min(max_workers or 10, len(calls))
+        from contextvars import copy_context  # noqa: PLC0415
+
         with ThreadPoolExecutor(max_workers=worker_count) as pool:
             if ctxs is not None:
-                futures = [pool.submit(_run, c, call_ctx) for c, call_ctx in zip(calls, ctxs)]
+                futures = [
+                    pool.submit(copy_context().run, _run, c, call_ctx)
+                    for c, call_ctx in zip(calls, ctxs)
+                ]
             else:
-                futures = [pool.submit(_run, c, shared_ctx) for c in calls]
+                futures = [pool.submit(copy_context().run, _run, c, shared_ctx) for c in calls]
             return [f.result() for f in futures]
 
     def _partition_calls(self, calls: list[ToolCall]) -> list[dict[str, Any]]:

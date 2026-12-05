@@ -1731,3 +1731,28 @@ class TestSummarizeArgsAndRegistration:
         custom = BaseToolRegistry()
         register_done_tool(custom, name="finish")
         assert "finish" in custom.tool_specs and "done" not in custom.tool_specs
+
+
+def test_concurrent_batch_preserves_contextvars() -> None:
+    from contextvars import ContextVar
+
+    from looplet.tools import BaseToolRegistry, ToolSpec
+    from looplet.types import ToolCall
+
+    scoped: ContextVar[str] = ContextVar("scoped", default="unset")
+    reg = BaseToolRegistry()
+    reg.register(
+        ToolSpec(
+            name="read_ctx",
+            description="Read ContextVar",
+            parameters={"i": "int"},
+            execute=lambda *, i: {"i": i, "ctx": scoped.get()},
+            concurrent_safe=True,
+        )
+    )
+    token = scoped.set("caller-scope")
+    try:
+        results = reg.dispatch_batch([ToolCall("read_ctx", {"i": i}) for i in range(4)])
+    finally:
+        scoped.reset(token)
+    assert [r.data for r in results] == [{"i": i, "ctx": "caller-scope"} for i in range(4)]

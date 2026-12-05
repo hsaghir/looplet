@@ -276,7 +276,17 @@ def _unwrap_command(argv: list[str], *, depth: int = 0) -> tuple[list[tuple[str,
             if tok == "--":
                 pos += 1
                 break
-            if tok in ("-u", "-C", "-S", "--unset", "--chdir", "--split-string"):
+            if tok in ("-S", "--split-string") and pos + 1 < len(cmd):
+                inner = decode_shell_commands(cmd[pos + 1], _depth=depth + 1)
+                out.extend(inner.commands)
+                pos += 2
+                continue
+            if tok.startswith("--split-string="):
+                inner = decode_shell_commands(tok.split("=", 1)[1], _depth=depth + 1)
+                out.extend(inner.commands)
+                pos += 1
+                continue
+            if tok in ("-u", "-C", "--unset", "--chdir"):
                 pos += 2
                 continue
             if tok.startswith("-") or _ENV_ASSIGN_RE.match(tok):

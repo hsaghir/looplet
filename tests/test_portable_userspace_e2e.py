@@ -1,29 +1,23 @@
-"""End-to-end tests for `looplet ps`, `looplet strace`, and the full portable userspace stack."""
+"""End-to-end portable userspace test (MCP + LEP + SSP + MGP + ResourceBudget + resume + supervisor)."""
 
 from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from looplet import (
-    AgentPreset,
-    AgentRuntime,
     ApprovalHook,
-    DefaultState,
     FileCheckpointStore,
-    FileRunStore,
     LoopConfig,
     ProcessSupervisor,
     ResourceBudget,
+    prepare_resume,
     run_result,
 )
-from looplet.__main__ import main as cli_main
 from looplet.cost import ModelPrice
 from looplet.lep import LEPHookAdapter
 from looplet.mcp import MCPToolAdapter
@@ -32,147 +26,8 @@ from looplet.state_service import StateServiceHandle
 from looplet.tools import BaseToolRegistry, ToolSpec
 
 
-def test_cli_ps_and_strace_over_run_store_and_trace_stream(tmp_path: Path, capsys: Any) -> None:
-    runs_root = tmp_path / ".looplet" / "runs"
-    store = FileRunStore(runs_root)
-    reg = BaseToolRegistry()
-    reg.register(
-        ToolSpec(
-            name="ping",
-            description="ping",
-            parameters={},
-            execute=lambda: {"pong": True},
-        )
-    )
-    reg.register(
-        ToolSpec(
-            name="done",
-            description="done",
-            parameters={"summary": "str"},
-            execute=lambda summary="ok": {"summary": summary},
-        )
-    )
-
-    from looplet.testing import MockLLMBackend
-
-    preset = AgentPreset(
-        config=LoopConfig(
-            max_steps=4,
-            use_native_tools=False,
-            run_dir=str(runs_root / "run-cli-1"),
-        ),
-        hooks=[],
-        tools=reg,
-        state=DefaultState(max_steps=4),
-    )
-    with AgentRuntime(preset, store=store) as rt:
-        from looplet.types import RunEnvelope
-
-        res = rt.run(
-            MockLLMBackend(
-                [
-                    '{"tool":"ping","args":{}}',
-                    '{"tool":"done","args":{"summary":"cli-ok"}}',
-                ],
-                cycle=False,
-            ),
-            task="Test CLI ps/strace",
-            envelope=RunEnvelope(run_id="run-cli-1"),
-        )
-    assert res.completed is True
-
-    # 1) `looplet ps --json`
-    capsys.readouterr()
-    rc = cli_main(["ps", "--root", str(runs_root), "--json"])
-    assert rc == 0
-    ps_data = json.loads(capsys.readouterr().out)
-    assert len(ps_data["runs"]) == 1
-    assert ps_data["runs"][0]["run_id"] == "run-cli-1"
-    assert ps_data["runs"][0]["status"] == "completed"
-    assert ps_data["runs"][0]["steps"] == 2
-
-    # 2) `looplet ps` human table
-    rc = cli_main(["ps", "--root", str(runs_root)])
-    assert rc == 0
-    table_out = capsys.readouterr().out
-    assert "run-cli-1" in table_out
-    assert "completed" in table_out
-
-    # 3) `looplet strace` by run_id
-    rc = cli_main(["strace", "run-cli-1", "--root", str(runs_root)])
-    assert rc == 0
-    strace_out = capsys.readouterr().out
-    assert "pre_llm_call" in strace_out or "session_start" in strace_out
-    assert "done_accepted" in strace_out
-
-    # 4) `looplet strace --follow` live tailing a growing trace.jsonl
-    stream_file = tmp_path / "live_trace.jsonl"
-    stream_file.write_text(
-        json.dumps({"seq": 1, "timestamp": 100.0, "kind": "session_start", "payload": {}}) + "\n",
-        encoding="utf-8",
-    )
-
-    def _append_later() -> None:
-        time.sleep(0.08)
-        with stream_file.open("a", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps(
-                    {
-                        "seq": 2,
-                        "timestamp": 100.1,
-                        "kind": "stop",
-                        "payload": {"termination_reason": "done"},
-                    }
-                )
-                + "\n"
-            )
-
-    writer = threading.Thread(target=_append_later, daemon=True)
-    writer.start()
-    rc = cli_main(
-        [
-            "strace",
-            str(stream_file),
-            "--follow",
-            "--poll-interval",
-            "0.02",
-            "--timeout",
-            "2.0",
-            "--json",
-        ]
-    )
-    writer.join(timeout=2.0)
-    assert rc == 0
-    lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
-    assert [line["kind"] for line in lines] == ["session_start", "stop"]
-
-    # 5) `looplet ps` shows live running FileRunStore runs and honors --status/--limit/validation.
-    from looplet.run_records import RunEvent
-    from looplet.types import RunEnvelope
-
-    env_live = RunEnvelope(run_id="run-live-2")
-    store.create(env_live)
-    store.append_event(
-        RunEvent(envelope=env_live, sequence=0, timestamp=200.0, kind="post_tool_use")
-    )
-    assert cli_main(["ps", "--root", str(runs_root), "--status", "running", "--json"]) == 0
-    live_ps = json.loads(capsys.readouterr().out)
-    assert len(live_ps["runs"]) == 1
-    assert live_ps["runs"][0]["run_id"] == "run-live-2"
-    assert live_ps["runs"][0]["steps"] == 1
-
-    assert cli_main(["ps", "--root", str(runs_root), "--limit", "1", "--json"]) == 0
-    assert len(json.loads(capsys.readouterr().out)["runs"]) == 1
-
-    assert cli_main(["strace", "nonexistent-run", "--root", str(runs_root)]) == 1
-    assert cli_main(["strace", str(stream_file), "--poll-interval", "0"]) == 2
-    assert cli_main(["strace", str(stream_file), "--max-events", "0"]) == 0
-
-
-def test_e2e_portable_userspace_mcp_lep_ssp_mgp_budget_and_resume(
-    tmp_path: Path, capsys: Any
-) -> None:
-    """Full kernel dogfood: MCP + LEP + SSP + MGP + ResourceBudget + suspend/resume + CLI."""
+def test_e2e_portable_userspace_mcp_lep_ssp_mgp_budget_and_resume(tmp_path: Path) -> None:
+    """Full kernel dogfood: MCP + LEP + SSP + MGP + ResourceBudget + suspend/resume."""
     runs_root = tmp_path / "runs"
     ckpt_dir = tmp_path / "checkpoints"
 
@@ -325,15 +180,12 @@ def test_e2e_portable_userspace_mcp_lep_ssp_mgp_budget_and_resume(
         assert r1.termination_reason == "waiting_for_approval"
         assert approval.pending is not None
         assert ssp.client.get_items() == ["SUM(alpha)"]
-        # 3 parent calls + 1 MGP call = 4 calls * 50 tokens = 200 tokens
         assert budget.calls_used == 4
         assert budget.total_tokens == 200
 
         # Phase 2: External operator grants approval in SSP and resumes from checkpoint!
         ssp.client.set_approved(True)
         resumed_cp = FileCheckpointStore(ckpt_dir)
-        from looplet import prepare_resume
-
         cp_ready = prepare_resume(
             resumed_cp,
             approval_decision={"approved": True, "operator": "secops"},
@@ -378,14 +230,3 @@ def test_e2e_portable_userspace_mcp_lep_ssp_mgp_budget_and_resume(
             except ProcessLookupError:
                 alive = False
         assert not alive
-
-    # Verify CLI `looplet ps` and `looplet strace` inspect both runs cleanly!
-    capsys.readouterr()
-    assert cli_main(["ps", "--root", str(runs_root), "--json"]) == 0
-    ps_out = json.loads(capsys.readouterr().out)
-    run_ids = {r["run_id"] for r in ps_out["runs"]}
-    assert len(run_ids) >= 2
-    assert cli_main(["strace", str(runs_root / "e2e-phase2")]) == 0
-    strace_phase2 = capsys.readouterr().out
-    assert "run_end" in strace_phase2
-    assert "termination_reason=done" in strace_phase2

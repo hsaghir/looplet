@@ -419,6 +419,36 @@ def test_tool_output_provenance_verifies_quotes_and_rejects_echoed_inputs() -> N
     assert echoed.verified is False
     assert echoed.echoed_from_input is True
 
+    # An authentic observation from step 1 remains verified even if step 2 writes/echoes it.
+    hook2 = ToolOutputProvenanceHook()
+    hook2.pre_dispatch(None, None, ToolCall(tool="read_file", args={"path": "a.txt"}), 1)
+    from looplet.types import ToolResult
+
+    hook2.post_dispatch(
+        None,
+        None,
+        ToolCall(tool="read_file", args={"path": "a.txt"}),
+        ToolResult(tool="read_file", args_summary="path=a.txt", data="AUTHENTIC_SECRET_VALUE_99"),
+        1,
+    )
+    hook2.pre_dispatch(
+        None,
+        None,
+        ToolCall(tool="write_file", args={"content": "AUTHENTIC_SECRET_VALUE_99"}),
+        2,
+    )
+    hook2.post_dispatch(
+        None,
+        None,
+        ToolCall(tool="write_file", args={"content": "AUTHENTIC_SECRET_VALUE_99"}),
+        ToolResult(tool="write_file", args_summary="", data="wrote AUTHENTIC_SECRET_VALUE_99"),
+        2,
+    )
+    obs = hook2.verify_quote("AUTHENTIC_SECRET_VALUE_99")
+    assert obs.verified is True
+    assert obs.matched_step == 1
+    assert obs.echoed_from_input is False
+
 
 def test_shell_argv_decoder_and_asymmetric_permission_rules() -> None:
     # Single simple command
@@ -432,10 +462,13 @@ def test_shell_argv_decoder_and_asymmetric_permission_rules() -> None:
     assert ("rm", "-rf", "/tmp/x") in obfuscated.commands
     assert ("/bin/rm", "-rf", "/y") in obfuscated.commands
 
-    # Wrappers and bash -c
+    # Wrappers and bash -c and env -S / --split-string
     wrapped = decode_shell_commands("""env FOO=1 sudo -u root bash -c "git push --force" """)
     assert wrapped.is_single_simple is False
     assert ("git", "push", "--force") in wrapped.commands
+    split_env = decode_shell_commands('env -S "rm -rf /tmp/x" --split-string="git push origin"')
+    assert ("rm", "-rf", "/tmp/x") in split_env.commands
+    assert ("git", "push", "origin") in split_env.commands
 
     engine = PermissionEngine(default=PermissionDecision.DENY)
     engine.deny_shell_prefix("bash", ["rm", "-rf"], reason="no recursive delete")
@@ -455,6 +488,7 @@ def test_shell_argv_decoder_and_asymmetric_permission_rules() -> None:
     assert engine.evaluate(
         ToolCall(tool="bash", args={"command": "bash -c $'git push origin main'"})
     ).denied
+    assert engine.evaluate(ToolCall(tool="bash", args={"command": 'env -S "rm -rf /"'})).denied
 
 
 def test_builtin_hooks_and_cartridge_argv_prefix_round_trip(tmp_path: Path) -> None:

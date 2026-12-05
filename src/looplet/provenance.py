@@ -2838,7 +2838,7 @@ class ToolOutputProvenanceHook:
         substantive = [line for line in lines if len(line) >= self.min_line_chars]
 
         with self._lock:
-            outputs = list(reversed(self._outputs))
+            outputs = list(self._outputs)
             inputs = list(self._inputs)
 
         matched_step: int | None = None

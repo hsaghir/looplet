@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import select
 import socket
 import time
 from typing import Any, Callable
@@ -11,6 +12,59 @@ from typing import Any, Callable
 def send_jsonl_line(sock: socket.socket, obj: dict[str, Any]) -> None:
     """Serialize ``obj`` as a single JSON line and send it over ``sock``."""
     sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+
+def is_socket_alive(sock: Any) -> bool:
+    """Zero-wait liveness probe before writing to a reused socket.
+
+    Returns ``False`` when a real socket reports EOF/error/hangup or stray
+    unexpected unread data; returns ``True`` for non-socket test doubles or
+    live idle sockets.
+    """
+    if not isinstance(sock, socket.socket):
+        return True
+    try:
+        fd = sock.fileno()
+        if fd == -1:
+            return False
+        poll_fn: Any = getattr(select, "poll", None)
+        if callable(poll_fn):
+            poller: Any = poll_fn()
+            poller.register(
+                fd,
+                select.POLLIN | getattr(select, "POLLERR", 0) | getattr(select, "POLLHUP", 0),
+            )
+            events = poller.poll(0)
+            if not events:
+                return True
+            _fd, revents = events[0]
+            if revents & (
+                getattr(select, "POLLERR", 0)
+                | getattr(select, "POLLHUP", 0)
+                | getattr(select, "POLLNVAL", 0)
+            ):
+                return False
+        else:
+            readable, _, errored = select.select([sock], [], [sock], 0)
+            if errored:
+                return False
+            if not readable:
+                return True
+        old_timeout = sock.gettimeout()
+        try:
+            sock.settimeout(0.0)
+            peek = getattr(socket, "MSG_PEEK", 0)
+            data = sock.recv(1, peek) if peek else sock.recv(1)
+            return len(data) > 0
+        finally:
+            try:
+                sock.settimeout(old_timeout)
+            except OSError:
+                pass
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
 
 
 class JsonlLineReader:
@@ -26,14 +80,21 @@ class JsonlLineReader:
         monotonic: Callable[[], float] | None = None,
     ) -> None:
         self._sock = sock
-        self._buf = b""
+        self._buf = bytearray()
         self._max_message_bytes = max_message_bytes
         self._error_type = error_type
         self._frame_label = frame_label
         self._monotonic = monotonic or time.monotonic
 
     def readline(self, *, deadline: float | None = None) -> str | None:
-        while b"\n" not in self._buf:
+        while True:
+            nl_idx = self._buf.find(b"\n")
+            if nl_idx != -1:
+                if nl_idx > self._max_message_bytes:
+                    raise self._error_type(f"{self._frame_label} exceeded max_message_bytes")
+                line = bytes(self._buf[:nl_idx])
+                del self._buf[: nl_idx + 1]
+                return line.decode("utf-8")
             if len(self._buf) > self._max_message_bytes:
                 raise self._error_type(f"{self._frame_label} exceeded max_message_bytes")
             if deadline is not None:
@@ -47,11 +108,8 @@ class JsonlLineReader:
                 if self._buf:
                     if len(self._buf) > self._max_message_bytes:
                         raise self._error_type(f"{self._frame_label} exceeded max_message_bytes")
-                    line, self._buf = self._buf, b""
+                    line = bytes(self._buf)
+                    self._buf.clear()
                     return line.decode("utf-8")
                 return None
-            self._buf += chunk
-        line, _, self._buf = self._buf.partition(b"\n")
-        if len(line) > self._max_message_bytes:
-            raise self._error_type(f"{self._frame_label} exceeded max_message_bytes")
-        return line.decode("utf-8")
+            self._buf.extend(chunk)

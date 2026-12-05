@@ -50,6 +50,7 @@ import json
 import logging
 import os
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -501,10 +502,19 @@ class StateServiceClient:
 
 
 def _terminate_and_reap(proc: subprocess.Popen[bytes]) -> None:
-    try:
-        proc.terminate()
-    except Exception:  # pragma: no cover - best effort
-        pass
+    if os.name == "posix" and getattr(proc, "pid", None):
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except Exception:  # pragma: no cover - best effort
+            try:
+                proc.terminate()
+            except Exception:  # pragma: no cover - best effort
+                pass
+    else:
+        try:
+            proc.terminate()
+        except Exception:  # pragma: no cover - best effort
+            pass
     try:
         proc.wait(timeout=5)
         return
@@ -512,10 +522,19 @@ def _terminate_and_reap(proc: subprocess.Popen[bytes]) -> None:
         pass
     except Exception:  # pragma: no cover - best effort
         pass
-    try:
-        proc.kill()
-    except Exception:  # pragma: no cover - best effort
-        pass
+    if os.name == "posix" and getattr(proc, "pid", None):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:  # pragma: no cover - best effort
+            try:
+                proc.kill()
+            except Exception:  # pragma: no cover - best effort
+                pass
+    else:
+        try:
+            proc.kill()
+        except Exception:  # pragma: no cover - best effort
+            pass
     try:
         proc.wait(timeout=1)
     except Exception:  # pragma: no cover - best effort
@@ -604,6 +623,7 @@ class StateServiceHandle:
                 argv,
                 stdin=subprocess.DEVNULL,
                 env=cls._server_env(socket_path, env),
+                start_new_session=os.name == "posix",
             )
         except BaseException:
             try:

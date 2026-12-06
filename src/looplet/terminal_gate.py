@@ -172,7 +172,7 @@ class TerminalGateHook:
         if self.workspace_root is None and config is not None:
             ep = getattr(config, "execution_policy", None)
             ws_root = getattr(ep, "workspace_root", None) if ep is not None else None
-            if isinstance(ws_root, str) and ws_root.strip():
+            if isinstance(ws_root, Path) or (isinstance(ws_root, str) and ws_root.strip()):
                 self.workspace_root = Path(ws_root).resolve()
 
     def pre_loop(self, state: Any, session_log: Any, context: Any) -> None:

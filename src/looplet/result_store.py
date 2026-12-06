@@ -636,24 +636,35 @@ class ToolOutputSpilloverHook:
         return self.to_config()
 
     def _ensure_store(self) -> FileToolResultStore:
+        resources = getattr(self._loop_ctx, "resources", None)
+
+        def _bind_resource(store: FileToolResultStore) -> None:
+            if not isinstance(resources, dict):
+                return
+            existing = resources.get("tool_result_store")
+            if existing is None or type(existing).__name__ == "_AutomaticResultStore":
+                resources["tool_result_store"] = store
+
         if self._active_store is not None:
+            _bind_resource(self._active_store)
             return self._active_store
         if self._explicit_store is not None:
             self._active_store = self._explicit_store
+            _bind_resource(self._active_store)
             return self._active_store
-        resources = getattr(self._loop_ctx, "resources", None)
+        if self.persist_dir is not None:
+            created = FileToolResultStore(self.persist_dir, max_bytes=self.max_bytes)
+            self._active_store = created
+            _bind_resource(created)
+            return created
         if isinstance(resources, dict) and resources.get("tool_result_store") is not None:
             self._active_store = resources["tool_result_store"]
             assert self._active_store is not None
             return self._active_store
-        if self.persist_dir is not None:
-            created = FileToolResultStore(self.persist_dir, max_bytes=self.max_bytes)
-        else:
-            self._temp_dir = tempfile.TemporaryDirectory(prefix="looplet-spillover-")
-            created = FileToolResultStore(self._temp_dir.name, max_bytes=self.max_bytes)
+        self._temp_dir = tempfile.TemporaryDirectory(prefix="looplet-spillover-")
+        created = FileToolResultStore(self._temp_dir.name, max_bytes=self.max_bytes)
         self._active_store = created
-        if isinstance(resources, dict) and "tool_result_store" not in resources:
-            resources["tool_result_store"] = created
+        _bind_resource(created)
         return created
 
     def bind(self, loop_ctx: Any) -> None:

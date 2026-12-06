@@ -321,3 +321,66 @@ def test_terminal_gate_auto_discovers_provenance_and_ephemeral_spillover() -> No
     assert gate.denial_count == 1
     assert res.steps[0].tool_result.data["spilled"] is True
     assert spill._temp_dir is None
+
+
+def test_builtin_artifact_tools_fork_remapping_and_persist_dir_precedence(
+    tmp_path: Path,
+) -> None:
+    from looplet.builtin_tools import get_builtin_tool
+
+    assert get_builtin_tool("read_artifact_slice") is not None
+    assert get_builtin_tool("search_artifact") is not None
+
+    prov = ToolOutputProvenanceHook()
+    settle = SettlementHook(reserve_steps=1)
+    gate = TerminalGateHook(
+        provenance_hook=prov,
+        settlement_hook=settle,
+        verify_quotes=True,
+        quote_args=("evidence",),
+    )
+    reg = tools_from([], include_done=True)
+    parent = AgentPreset(
+        config=LoopConfig(max_steps=4, use_native_tools=False, disabled_defaults=["persistence"]),
+        hooks=[prov, settle, gate],
+        tools=reg,
+        state=DefaultState(max_steps=4),
+    )
+    child = parent.fork()
+    c_prov = next(h for h in child.hooks if isinstance(h, ToolOutputProvenanceHook))
+    c_settle = next(h for h in child.hooks if isinstance(h, SettlementHook))
+    c_gate = next(h for h in child.hooks if isinstance(h, TerminalGateHook))
+    assert c_gate.provenance_hook is c_prov
+    assert c_gate.settlement_hook is c_settle
+
+    # Explicit persist_dir takes precedence even when default persistence is enabled.
+    artifact_dir = tmp_path / "persisted-artifacts"
+    run_dir = tmp_path / "run-dir"
+
+    @tool
+    def big_out() -> str:
+        return "header\n" + ("a" * 300) + "\nNEEDLE_PERSIST=999\n"
+
+    llm = MockLLMBackend(
+        [
+            json.dumps({"tool": "big_out", "args": {}}),
+            json.dumps({"tool": "done", "args": {"summary": "done"}}),
+        ],
+        cycle=False,
+    )
+    spill = ToolOutputSpilloverHook(
+        max_inline_chars=80,
+        preview_chars=40,
+        persist_dir=artifact_dir,
+    )
+    res = run_result(
+        llm,
+        "Spill into persist_dir.",
+        tools_from([big_out], include_done=True, include_artifact_tools=True),
+        config=LoopConfig(max_steps=4, use_native_tools=False, run_dir=str(run_dir)),
+        hooks=[spill],
+    )
+    assert res.completed is True
+    art_id = res.steps[0].tool_result.data["artifact_id"]
+    persisted_store = FileToolResultStore(str(artifact_dir))
+    assert "NEEDLE_PERSIST=999" in persisted_store.read_result(art_id)["content"]

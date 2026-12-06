@@ -476,7 +476,24 @@ class AgentPreset:
                 return h
 
             source_hooks = list(hooks) if hooks is not None else self.hooks
-            forked_hooks = [_clone_hook(h) for h in source_hooks]
+            cloned_by_id: dict[int, Any] = {}
+            forked_hooks: list[Any] = []
+            for orig in source_hooks:
+                cloned = _clone_hook(orig)
+                cloned_by_id[id(orig)] = cloned
+                forked_hooks.append(cloned)
+            for cloned in forked_hooks:
+                if isinstance(cloned, TerminalGateHook):
+                    if (
+                        cloned.provenance_hook is not None
+                        and id(cloned.provenance_hook) in cloned_by_id
+                    ):
+                        cloned.provenance_hook = cloned_by_id[id(cloned.provenance_hook)]
+                    if (
+                        cloned.settlement_hook is not None
+                        and id(cloned.settlement_hook) in cloned_by_id
+                    ):
+                        cloned.settlement_hook = cloned_by_id[id(cloned.settlement_hook)]
             parent_hook_ids = {id(h) for h in self.hooks}
 
             child = AgentPreset(
@@ -592,6 +609,8 @@ class AgentPreset:
             ("list_tool_results", "list_results"),
             ("read_tool_result", "read_result"),
             ("search_tool_result", "search_result"),
+            ("read_artifact_slice", "read_result"),
+            ("search_artifact", "search_result"),
         ):
             if tool_name in names and not callable(getattr(store, method, None)):
                 errors.append(f"tool_result_store must provide callable {method} for {tool_name}")

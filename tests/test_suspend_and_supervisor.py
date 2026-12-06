@@ -329,6 +329,71 @@ def test_agent_runtime_resume_with_file_run_store_allocates_fresh_run_id(tmp_pat
         assert r2.run_envelope.parent_run_id == "run-store-orig"
 
 
+async def test_dogfood_agent_runtime_resume_async_with_file_run_store(tmp_path: Path) -> None:
+    from looplet import DefaultState, FileRunStore
+    from looplet.testing import AsyncMockLLMBackend
+    from looplet.types import RunEnvelope
+
+    runs_root = tmp_path / "async-runs"
+    store = FileRunStore(runs_root)
+    reg = BaseToolRegistry()
+    reg.register(
+        ToolSpec(
+            name="pause",
+            description="Pause for approval",
+            parameters={},
+            execute=lambda: {"needs_approval": True, "approval_description": "approve async"},
+        )
+    )
+    reg.register(
+        ToolSpec(
+            name="done",
+            description="Finish",
+            parameters={"summary": "str"},
+            execute=lambda summary="ok": {"summary": summary},
+        )
+    )
+    preset1 = AgentPreset(
+        config=LoopConfig(max_steps=4, use_native_tools=False),
+        hooks=[ApprovalHook()],
+        tools=reg,
+        state=DefaultState(max_steps=4),
+    )
+    with AgentRuntime(preset1, store=store, checkpoint_every_n_steps=1) as rt1:
+        r1 = await rt1.run_async(
+            AsyncMockLLMBackend(['{"tool":"pause","args":{}}'], cycle=False),
+            task="Pause async then resume.",
+            envelope=RunEnvelope(run_id="run-async-orig"),
+        )
+        assert r1.termination_reason == "waiting_for_approval"
+
+    cp = store.load_checkpoint("run-async-orig", "step_1")
+    assert cp is not None
+
+    preset2 = AgentPreset(
+        config=LoopConfig(max_steps=4, use_native_tools=False),
+        hooks=[],
+        tools=reg,
+        state=DefaultState(max_steps=4),
+    )
+    with AgentRuntime(preset2, store=store, checkpoint_every_n_steps=1) as rt2:
+        r2 = await rt2.resume_async(
+            AsyncMockLLMBackend(
+                ['{"tool":"done","args":{"summary":"async-resumed"}}'], cycle=False
+            ),
+            cp,
+            approval_decision={"approved": True},
+            input_event={"webhook": "ci_green"},
+            task="Pause async then resume.",
+        )
+        assert r2.completed is True
+        assert r2.output == {"summary": "async-resumed"}
+        assert r2.run_envelope is not None
+        assert r2.run_envelope.run_id != "run-async-orig"
+        assert r2.run_envelope.parent_run_id == "run-async-orig"
+        assert len(r2.metadata["resume_inputs"]) == 2
+
+
 def test_process_supervisor_kills_all_children_and_process_groups_on_error(tmp_path: Path) -> None:
     """Verify MCP + LEP + SSP (with grandchild!) + MGP clean up atomically on failure."""
     mcp_script = tmp_path / "mcp_srv.py"

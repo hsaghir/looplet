@@ -14,11 +14,17 @@ Start with the [Python quickstart](python.md) before choosing advanced controls.
 | Transient provider failures        | `ResilientBackend`                             |
 | Growing prompt context             | Automatic compaction and `context_window`      |
 | Repeated or wasteful actions       | `StagnationHook`, tool limits, budget warnings |
+| Multi-dimensional spend & time cap | `ResourceBudget` (`LoopConfig(resource_budget=...)`) |
+| Graceful wrap-up before budget end | `SettlementHook`                               |
+| Mid-turn steering injection        | `SteeringHook(intercept_dispatch=True)`        |
+| Untrusted tool-output framing      | `UntrustedBoundaryHook`                        |
+| Verbatim quote verification        | `ToolOutputProvenanceHook`                     |
 | Tool authorization                 | `PermissionEngine` and `PermissionHook`        |
+| Shell command prefix policy        | `PermissionEngine.{allow,deny,ask}_shell_prefix` |
 | Live events                        | `StreamingHook` and an emitter                 |
 | Local traces and aggregate metrics | `TracingHook` and `MetricsHook`                |
-| Crash recovery                     | `LoopConfig(checkpoint_dir=...)`               |
-| Cooperative stop                   | `CancelToken`                                  |
+| Crash recovery & suspend/resume    | `checkpoint_dir`, `prepare_resume()`, `AgentRuntime.resume()` / `resume_async()` |
+| Cooperative stop & child teardown  | `CancelToken`, `ProcessSupervisor`             |
 | Host-owned run lifecycle           | `AgentRuntime` + `RunStore`                    |
 
 ## Asynchronous loops
@@ -473,6 +479,34 @@ hooks = [
 
 Tune these limits from traces. Speculative low caps often prevent valid work.
 
+### Unified resource quotas and graceful settlement
+
+Use `ResourceBudget` when one quota must bound calls, tokens, USD cost,
+monotonic deadlines, and cancellation across a parent loop, `run_sub_loop`,
+router selections, and out-of-process `ModelGatewayServer` (`MGP`) requests:
+
+```python
+from looplet import LoopConfig, ResourceBudget, SettlementHook, run_result
+
+budget = ResourceBudget(max_calls=20, max_tokens=50_000, max_cost_usd=0.25, timeout_s=60.0)
+result = run_result(
+    llm,
+    task=task,
+    tools=tools,
+    config=LoopConfig(max_steps=15, resource_budget=budget),
+    hooks=[SettlementHook(reserve_steps=2, reserve_calls=2)],
+)
+```
+
+`SettlementHook` injects a wrap-up instruction and blocks non-settlement tools
+when remaining steps, calls, tokens, or seconds fall inside the configured
+reserve window. `ToolOutputProvenanceHook` records tool outputs per run so
+downstream validators can verify verbatim quoted lines and reject input echoes.
+For untrusted external tool payloads, attach `UntrustedBoundaryHook` to wrap
+outputs in cryptographic per-run nonce delimiters, and attach
+`SteeringHook(queue, intercept_dispatch=True)` to drain mid-turn host steering
+in `pre_dispatch` before remaining tool calls execute.
+
 ## Permissions and approval
 
 Rules are evaluated in order; the first match wins:
@@ -506,8 +540,13 @@ deny matcher blocks, while a failing allow matcher does not grant access.
 
 `engine.denials` is an append-only in-memory audit list with internal
 scaffolding arguments removed. Export it through a host-controlled logger if a
-durable audit record is required. Permission rules are policy, not a process
-sandbox. Untrusted code still needs OS or process isolation.
+durable audit record is required. For shell tools, prefer
+`engine.allow_shell_prefix("bash", ["pytest"])` and
+`engine.deny_shell_prefix("bash", ["rm", "-rf"])`: `ALLOW` matches only a single
+literal simple command, while `DENY`/`ASK` inspect pipelines, redirections,
+quotes, and wrappers (`env`, `sudo`, `sh -c`) via `decode_shell_commands()`.
+Permission rules are policy, not a process sandbox. Untrusted code still needs
+OS or process isolation.
 
 ## Structured events
 
@@ -600,6 +639,13 @@ Preserve damaged files and reconcile possible effects before repairing recovery 
 Other named run namespaces remain isolated.
 These recovery changes require [version `0.4.1` or newer](install.md#unreleased-safety-fixes).
 
+
+For explicit suspend/resume after `ApprovalHook` (`waiting_for_approval`) or an
+external pause, call `prepare_resume(source, approval_decision=..., input_event=...)`
+or `AgentRuntime.resume()` / `await AgentRuntime.resume_async()`. Completed
+checkpoints require `branch_from_checkpoint()` instead. Use `ProcessSupervisor`
+to track spawned protocol handles (`MCPToolAdapter`, `LEPHookAdapter`,
+`StateServiceHandle`, `ModelGatewayHandle`) for deterministic LIFO teardown.
 An interrupted tool can leave an `effect_unknown` pending record.
 Resume then raises `UncertainToolEffect` before another model or tool call.
 This prevents a blind retry that could duplicate an external effect.

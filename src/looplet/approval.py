@@ -116,8 +116,8 @@ class ApprovalHook:
         """Detect ``needs_approval`` in tool result and stop the loop."""
         from looplet.hook_decision import HookDecision  # noqa: PLC0415
 
-        data = getattr(tool_result, "data", None) or {}
-        if not data.get("needs_approval"):
+        data = getattr(tool_result, "data", None)
+        if not isinstance(data, dict) or not data.get("needs_approval"):
             return None
 
         self._pending = ApprovalRequest(

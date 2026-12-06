@@ -422,6 +422,23 @@ class _RecordingBase:
         # Set by a TrajectoryRecorder hook so captured calls link back to
         # the step they happened in; optional.
         self.current_step_num: int | None = None
+        if hasattr(backend, "generate_with_tools"):
+            self.generate_with_tools = self._generate_with_tools_impl  # type: ignore[attr-defined]
+        if hasattr(backend, "stream") and getattr(backend, "stream_in_loop", True):
+            self.stream = self._stream_impl  # type: ignore[attr-defined]
+            self.stream_in_loop = True
+
+    @staticmethod
+    def _call_error_details(
+        exc: BaseException, response: Any = None
+    ) -> tuple[str, str | None, Any]:
+        error = f"{type(exc).__name__}: {exc}"
+        termination_reason = exc.termination_reason if isinstance(exc, TerminalLLMError) else None
+        if not response:
+            partial_blocks = getattr(exc, "_looplet_partial_blocks", None)
+            if isinstance(partial_blocks, list) and partial_blocks:
+                response = partial_blocks
+        return error, termination_reason, response
 
     def _serialize_call_for_spool(self, call: LLMCall) -> dict[str, Any]:
         raw = dict(vars(call))
@@ -1214,34 +1231,6 @@ class RecordingLLMBackend(_RecordingBase):
     keeps working unchanged.
     """
 
-    def __init__(
-        self,
-        backend: Any,
-        *,
-        max_chars_per_call: int = 200_000,
-        redact: Callable[[str], str] | None = None,
-        redact_upstream: bool = True,
-        attempt_directory: str | Path | None = None,
-        blob_store: _TraceBlobStore | None = None,
-        trace_stream: _TraceEventStream | None = None,
-        compact_blobs: bool = False,
-    ) -> None:
-        super().__init__(
-            backend,
-            max_chars_per_call=max_chars_per_call,
-            redact=redact,
-            redact_upstream=redact_upstream,
-            attempt_directory=attempt_directory,
-            blob_store=blob_store,
-            trace_stream=trace_stream,
-            compact_blobs=compact_blobs,
-        )
-        if hasattr(backend, "generate_with_tools"):
-            self.generate_with_tools = self._generate_with_tools_impl
-        if hasattr(backend, "stream") and getattr(backend, "stream_in_loop", True):
-            self.stream = self._stream_impl
-            self.stream_in_loop = True
-
     def generate(
         self,
         prompt: str,
@@ -1286,9 +1275,7 @@ class RecordingLLMBackend(_RecordingBase):
             return response
         except BaseException as exc:
             failure = exc
-            error = f"{type(exc).__name__}: {exc}"
-            if isinstance(exc, TerminalLLMError):
-                termination_reason = exc.termination_reason
+            error, termination_reason, _ = self._call_error_details(exc)
             raise
         finally:
             self._record(
@@ -1356,12 +1343,7 @@ class RecordingLLMBackend(_RecordingBase):
             return response
         except BaseException as exc:
             failure = exc
-            error = f"{type(exc).__name__}: {exc}"
-            if isinstance(exc, TerminalLLMError):
-                termination_reason = exc.termination_reason
-            partial_blocks = getattr(exc, "_looplet_partial_blocks", None)
-            if not response and isinstance(partial_blocks, list) and partial_blocks:
-                response = partial_blocks
+            error, termination_reason, response = self._call_error_details(exc, response)
             raise
         finally:
             self._record(
@@ -1441,9 +1423,7 @@ class RecordingLLMBackend(_RecordingBase):
                         close()
         except BaseException as exc:
             failure = exc
-            error = f"{type(exc).__name__}: {exc}"
-            if isinstance(exc, TerminalLLMError):
-                termination_reason = exc.termination_reason
+            error, termination_reason, _ = self._call_error_details(exc)
             raise
         finally:
             self._record(
@@ -1468,34 +1448,6 @@ class RecordingLLMBackend(_RecordingBase):
 
 class AsyncRecordingLLMBackend(_RecordingBase):
     """Async counterpart to :class:`RecordingLLMBackend`."""
-
-    def __init__(
-        self,
-        backend: Any,
-        *,
-        max_chars_per_call: int = 200_000,
-        redact: Callable[[str], str] | None = None,
-        redact_upstream: bool = True,
-        attempt_directory: str | Path | None = None,
-        blob_store: _TraceBlobStore | None = None,
-        trace_stream: _TraceEventStream | None = None,
-        compact_blobs: bool = False,
-    ) -> None:
-        super().__init__(
-            backend,
-            max_chars_per_call=max_chars_per_call,
-            redact=redact,
-            redact_upstream=redact_upstream,
-            attempt_directory=attempt_directory,
-            blob_store=blob_store,
-            trace_stream=trace_stream,
-            compact_blobs=compact_blobs,
-        )
-        if hasattr(backend, "generate_with_tools"):
-            self.generate_with_tools = self._generate_with_tools_impl
-        if hasattr(backend, "stream") and getattr(backend, "stream_in_loop", True):
-            self.stream = self._stream_impl
-            self.stream_in_loop = True
 
     async def generate(
         self,
@@ -1548,9 +1500,7 @@ class AsyncRecordingLLMBackend(_RecordingBase):
             return response
         except BaseException as exc:
             failure = exc
-            error = f"{type(exc).__name__}: {exc}"
-            if isinstance(exc, TerminalLLMError):
-                termination_reason = exc.termination_reason
+            error, termination_reason, _ = self._call_error_details(exc)
             raise
         finally:
             try:
@@ -1632,12 +1582,7 @@ class AsyncRecordingLLMBackend(_RecordingBase):
             return response
         except BaseException as exc:
             failure = exc
-            partial_blocks = getattr(exc, "_looplet_partial_blocks", None)
-            if not response and isinstance(partial_blocks, list) and partial_blocks:
-                response = partial_blocks
-            error = f"{type(exc).__name__}: {exc}"
-            if isinstance(exc, TerminalLLMError):
-                termination_reason = exc.termination_reason
+            error, termination_reason, response = self._call_error_details(exc, response)
             raise
         finally:
             try:
@@ -1741,9 +1686,7 @@ class AsyncRecordingLLMBackend(_RecordingBase):
                             await pending
         except BaseException as exc:
             failure = exc
-            error = f"{type(exc).__name__}: {exc}"
-            if isinstance(exc, TerminalLLMError):
-                termination_reason = exc.termination_reason
+            error, termination_reason, _ = self._call_error_details(exc)
             raise
         finally:
             try:

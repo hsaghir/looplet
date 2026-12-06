@@ -121,8 +121,7 @@ class SharedModelBudget:
         self, *, deadline: float | None = None, cancel_token: CancelToken | None = None
     ) -> Iterator[None]:
         """Admit one provider attempt, including direct host/helper SDK calls."""
-        self.charge(deadline=deadline, cancel_token=cancel_token)
-        with single_model_request():
+        with _admit_budget_call(self, deadline=deadline, cancel_token=cancel_token):
             yield
 
     def checkpoint_state(self) -> dict[str, Any]:
@@ -163,32 +162,68 @@ class SharedModelBudget:
         deadline: float | None = None,
         cancel_token: CancelToken | None = None,
     ) -> Any:
-        from looplet.loop import _ScopedLLMProxy, _SyncToAsyncLLM
+        return _wrap_budgeted_backend(
+            self,
+            backend,
+            deadline=deadline,
+            cancel_token=cancel_token,
+            owner_label="shared model budget",
+        )
 
-        if isinstance(backend, _SyncToAsyncLLM):
-            return _SyncToAsyncLLM(
-                self.wrap(backend._backend, deadline=deadline, cancel_token=cancel_token)
+
+@contextmanager
+def _admit_budget_call(
+    budget: Any, *, deadline: float | None = None, cancel_token: Any | None = None
+) -> Iterator[None]:
+    budget.charge(deadline=deadline, cancel_token=cancel_token)
+    with single_model_request():
+        yield
+
+
+def _wrap_budgeted_backend(
+    budget: Any,
+    backend: Any,
+    *,
+    deadline: float | None = None,
+    cancel_token: Any | None = None,
+    owner_label: str = "budget",
+) -> Any:
+    from looplet.loop import _ScopedLLMProxy, _SyncToAsyncLLM
+
+    if isinstance(backend, _SyncToAsyncLLM):
+        return _SyncToAsyncLLM(
+            _wrap_budgeted_backend(
+                budget,
+                backend._backend,
+                deadline=deadline,
+                cancel_token=cancel_token,
+                owner_label=owner_label,
             )
-        if isinstance(backend, _ScopedLLMProxy):
-            wrapped = self.wrap(backend._backend, deadline=deadline, cancel_token=cancel_token)
-            return _ScopedLLMProxy(
-                wrapped,
-                wrapped if callable(getattr(wrapped, "_scope_calls", None)) else backend._recording,
-                backend._scope,
-                step_num=backend._step_num,
-                _scope_id=backend._scope_id,
-            )
-        if isinstance(backend, _BudgetedBackend) and backend.budget is self:
-            if backend.deadline is not None:
-                deadline = (
-                    min(backend.deadline, deadline) if deadline is not None else backend.deadline
-                )
-            if backend.cancel_token is not None and cancel_token is not None:
-                if backend.cancel_token is not cancel_token:
-                    raise ValueError("shared model budget cannot replace a cancellation token")
-            cancel_token = cancel_token or backend.cancel_token
-            backend = backend.backend
-        return _BudgetedBackend(backend, self, deadline, cancel_token)
+        )
+    if isinstance(backend, _ScopedLLMProxy):
+        wrapped = _wrap_budgeted_backend(
+            budget,
+            backend._backend,
+            deadline=deadline,
+            cancel_token=cancel_token,
+            owner_label=owner_label,
+        )
+        return _ScopedLLMProxy(
+            wrapped,
+            wrapped if callable(getattr(wrapped, "_scope_calls", None)) else backend._recording,
+            backend._scope,
+            step_num=backend._step_num,
+            _scope_id=backend._scope_id,
+        )
+    if isinstance(backend, _BudgetedBackend) and backend.budget is budget:
+        if backend.deadline is not None:
+            deadline = min(backend.deadline, deadline) if deadline is not None else backend.deadline
+        if backend.cancel_token is not None and cancel_token is not None:
+            if backend.cancel_token is not cancel_token:
+                raise ValueError(f"{owner_label} cannot replace a cancellation token")
+        cancel_token = cancel_token or backend.cancel_token
+        backend = backend.backend
+    return _BudgetedBackend(backend, budget, deadline, cancel_token)
 
 
 @dataclass(frozen=True)

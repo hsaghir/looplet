@@ -263,7 +263,7 @@ if TYPE_CHECKING:
         replay_loop,
     )
     from looplet.resilient import AsyncResilientBackend, ResilientBackend, RetryExhausted
-    from looplet.result_store import FileToolResultStore
+    from looplet.result_store import FileToolResultStore, ToolOutputSpilloverHook
     from looplet.run_records import ArtifactRef, RunEvent, RunRecord, event_from_payload
     from looplet.run_store import FileRunStore, MemoryRunStore, RunStore
     from looplet.runtime import AgentRuntime, ProcessSupervisor, RunHandle
@@ -307,6 +307,7 @@ if TYPE_CHECKING:
     )
     from looplet.subprocess_tool import run_subprocess_tool, terminate_process_tree
     from looplet.telemetry import MetricsCollector, MetricsHook, Tracer, TracingHook
+    from looplet.terminal_gate import TerminalGateHook
     from looplet.testing import AsyncMockLLMBackend, LLMResponsesExhausted, MockLLMBackend
     from looplet.tools import (
         BaseToolRegistry,
@@ -566,7 +567,8 @@ _EXPORT_MODULES: dict[str, tuple[str, ...]] = {
     "looplet.steering": ("SteeringHook", "SteeringQueue"),
     "looplet.untrusted_boundary": ("UntrustedBoundaryHook",),
     "looplet.resilient": ("AsyncResilientBackend", "ResilientBackend", "RetryExhausted"),
-    "looplet.result_store": ("FileToolResultStore",),
+    "looplet.result_store": ("FileToolResultStore", "ToolOutputSpilloverHook"),
+    "looplet.terminal_gate": ("TerminalGateHook",),
     "looplet.run_records": ("ArtifactRef", "RunEvent", "RunRecord", "event_from_payload"),
     "looplet.run_store": ("FileRunStore", "MemoryRunStore", "RunStore"),
     "looplet.runtime": ("AgentRuntime", "ProcessSupervisor", "RunHandle"),
@@ -895,6 +897,8 @@ __all__ = [
     "result_fingerprint",
     "result_size_fingerprint",
     "SettlementHook",
+    "TerminalGateHook",
+    "ToolOutputSpilloverHook",
     "SteeringHook",
     "SteeringQueue",
     "UntrustedBoundaryHook",

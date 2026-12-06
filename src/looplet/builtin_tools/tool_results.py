@@ -201,6 +201,48 @@ def _search(
     )
 
 
+def _read_artifact_slice(
+    *,
+    artifact_id: str,
+    offset: int = 0,
+    limit: int = 2000,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    json_pointer: str = "",
+    ctx: ToolContext,
+) -> dict[str, Any]:
+    res = _read(
+        result_key=artifact_id,
+        json_pointer=json_pointer,
+        offset=offset,
+        limit=limit,
+        start_line=start_line,
+        end_line=end_line,
+        ctx=ctx,
+    )
+    return {**res, "artifact_id": artifact_id}
+
+
+def _search_artifact(
+    *,
+    artifact_id: str,
+    pattern: str,
+    offset: int = 0,
+    limit: int = 5,
+    json_pointer: str = "",
+    ctx: ToolContext,
+) -> dict[str, Any]:
+    res = _search(
+        result_key=artifact_id,
+        query=pattern,
+        json_pointer=json_pointer,
+        offset=offset,
+        limit=limit,
+        ctx=ctx,
+    )
+    return {**res, "artifact_id": artifact_id}
+
+
 _OFFSET = {
     "type": "integer",
     "minimum": 0,
@@ -303,4 +345,64 @@ RECALL_SPEC = ToolSpec(
     read_only=True,
     result_is_view=True,
     origin="builtin",
+)
+
+ARTIFACT_SPECS = (
+    ToolSpec(
+        name="read_artifact_slice",
+        description=(
+            "Read a bounded character slice or line range from a spilled artifact by artifact_id. "
+            "Continue with next_offset."
+        ),
+        parameters={
+            "artifact_id": {
+                "type": "string",
+                "description": "Opaque artifact_id returned by a spilled tool result.",
+            },
+            "offset": _OFFSET,
+            "limit": {"type": "integer", "minimum": 1, "maximum": 8000, "default": 2000},
+            "start_line": {
+                "type": ["integer", "null"],
+                "minimum": 1,
+                "default": None,
+                "description": "Optional 1-based starting line number.",
+            },
+            "end_line": {
+                "type": ["integer", "null"],
+                "minimum": 1,
+                "default": None,
+                "description": "Optional 1-based inclusive ending line number.",
+            },
+            "json_pointer": _POINTER,
+        },
+        execute=_read_artifact_slice,
+        requires=["tool_result_store"],
+        concurrent_safe=True,
+        read_only=True,
+        result_is_view=True,
+        origin="builtin",
+    ),
+    ToolSpec(
+        name="search_artifact",
+        description=(
+            "Search literal text inside a spilled artifact by artifact_id and return "
+            "character offsets with bounded excerpts."
+        ),
+        parameters={
+            "artifact_id": {
+                "type": "string",
+                "description": "Opaque artifact_id returned by a spilled tool result.",
+            },
+            "pattern": {"type": "string", "minLength": 1, "maxLength": 256},
+            "offset": _OFFSET,
+            "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5},
+            "json_pointer": _POINTER,
+        },
+        execute=_search_artifact,
+        requires=["tool_result_store"],
+        concurrent_safe=True,
+        read_only=True,
+        result_is_view=True,
+        origin="builtin",
+    ),
 )

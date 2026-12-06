@@ -565,3 +565,177 @@ class FileToolResultStore:
                     raise ValueError("Checkpoint result content does not match its key")
             self._save_catalog()
             self._reset_checkpoint_catalog()
+
+
+_DEFAULT_SPILLOVER_SKIP_TOOLS = frozenset(
+    {
+        "done",
+        "list_tool_results",
+        "read_tool_result",
+        "search_tool_result",
+        "recall_result",
+        "read_artifact_slice",
+        "search_artifact",
+    }
+)
+
+
+class ToolOutputSpilloverHook:
+    """Automatic ``post_dispatch`` artifact spillover for large arbitrary tool outputs.
+
+    When a tool returns data whose serialized size exceeds
+    ``max_inline_chars``, the full payload is written into a
+    :class:`FileToolResultStore` addressed by an opaque ``artifact_id``
+    (``sha256:...``) without exposing raw host filesystem paths. The inline
+    tool result is replaced via ``HookDecision(updated_result=...)`` with a
+    bounded preview and instructions to inspect slices via
+    ``read_artifact_slice`` / ``search_artifact`` (or ``read_tool_result`` /
+    ``search_tool_result``).
+    """
+
+    def __init__(
+        self,
+        *,
+        max_inline_chars: int = 8000,
+        preview_chars: int = 2000,
+        store: FileToolResultStore | None = None,
+        persist_dir: str | Path | None = None,
+        max_bytes: int | None = None,
+        excluded_tools: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
+    ) -> None:
+        if type(max_inline_chars) is not int or max_inline_chars < 64:
+            raise ValueError("max_inline_chars must be an integer >= 64")
+        if type(preview_chars) is not int or preview_chars < 0:
+            raise ValueError("preview_chars must be a nonnegative integer")
+        self.max_inline_chars = max_inline_chars
+        self.preview_chars = min(preview_chars, max_inline_chars)
+        self._explicit_store = store
+        self.persist_dir = str(Path(persist_dir).resolve()) if persist_dir is not None else None
+        self.max_bytes = max_bytes
+        self.excluded_tools: frozenset[str] = frozenset(
+            str(t).strip() for t in excluded_tools if str(t).strip()
+        )
+        self._loop_ctx: Any = None
+        self._active_store: FileToolResultStore | None = store
+        self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._terminal_tools: frozenset[str] = frozenset({"done"})
+
+    def to_config(self) -> dict[str, Any]:
+        cfg: dict[str, Any] = {
+            "max_inline_chars": self.max_inline_chars,
+            "preview_chars": self.preview_chars,
+            "excluded_tools": sorted(self.excluded_tools),
+        }
+        if self.persist_dir is not None:
+            cfg["persist_dir"] = self.persist_dir
+        if self.max_bytes is not None:
+            cfg["max_bytes"] = self.max_bytes
+        return cfg
+
+    def provenance_config(self) -> dict[str, Any]:
+        return self.to_config()
+
+    def _ensure_store(self) -> FileToolResultStore:
+        if self._active_store is not None:
+            return self._active_store
+        if self._explicit_store is not None:
+            self._active_store = self._explicit_store
+            return self._active_store
+        resources = getattr(self._loop_ctx, "resources", None)
+        if isinstance(resources, dict) and resources.get("tool_result_store") is not None:
+            self._active_store = resources["tool_result_store"]
+            assert self._active_store is not None
+            return self._active_store
+        if self.persist_dir is not None:
+            created = FileToolResultStore(self.persist_dir, max_bytes=self.max_bytes)
+        else:
+            self._temp_dir = tempfile.TemporaryDirectory(prefix="looplet-spillover-")
+            created = FileToolResultStore(self._temp_dir.name, max_bytes=self.max_bytes)
+        self._active_store = created
+        if isinstance(resources, dict) and "tool_result_store" not in resources:
+            resources["tool_result_store"] = created
+        return created
+
+    def bind(self, loop_ctx: Any) -> None:
+        self._loop_ctx = loop_ctx
+        config = getattr(loop_ctx, "config", None)
+        if config is not None:
+            names = {
+                getattr(config, "done_tool", "done"),
+                *(getattr(config, "done_tools", ()) or ()),
+            }
+            self._terminal_tools = frozenset(str(n) for n in names if n)
+        self._ensure_store()
+
+    def on_loop_end(self, state: Any, session_log: Any, context: Any, llm: Any) -> int:
+        del state, session_log, context, llm
+        if self._temp_dir is not None:
+            try:
+                self._temp_dir.cleanup()
+            except OSError:
+                pass
+            self._temp_dir = None
+            resources = getattr(self._loop_ctx, "resources", None)
+            if (
+                isinstance(resources, dict)
+                and resources.get("tool_result_store") is self._active_store
+            ):
+                resources.pop("tool_result_store", None)
+            self._active_store = self._explicit_store
+        return 0
+
+    def post_dispatch(
+        self,
+        state: Any,
+        session_log: Any,
+        tool_call: Any,
+        tool_result: Any,
+        step_num: int,
+    ) -> Any:
+        from dataclasses import replace  # noqa: PLC0415
+
+        from looplet.hook_decision import HookDecision  # noqa: PLC0415
+
+        del state, session_log, step_num
+        tool_name = str(getattr(tool_call, "tool", "") or getattr(tool_result, "tool", ""))
+        if (
+            not tool_name
+            or tool_name.startswith("__")
+            or tool_name in self._terminal_tools
+            or tool_name in _DEFAULT_SPILLOVER_SKIP_TOOLS
+            or tool_name in self.excluded_tools
+        ):
+            return None
+        meta = getattr(tool_result, "metadata", None) or {}
+        if meta.get("result_is_view"):
+            return None
+        data = getattr(tool_result, "data", None)
+        if data is None:
+            return None
+        if isinstance(data, dict) and data.get("spilled") and data.get("artifact_id"):
+            return None
+        raw = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False, default=str)
+        if len(raw) <= self.max_inline_chars:
+            return None
+
+        store = self._ensure_store()
+        artifact_id = store.store_result(data)
+        preview = raw[: self.preview_chars]
+        spilled_payload = {
+            "spilled": True,
+            "artifact_id": artifact_id,
+            "result_key": artifact_id,
+            "total_chars": len(raw),
+            "preview": preview,
+            "note": (
+                f"Output exceeded {self.max_inline_chars} chars ({len(raw)} chars total) "
+                f"and was saved as artifact {artifact_id}. "
+                "Call read_artifact_slice(artifact_id=..., offset=..., limit=...) "
+                "or search_artifact(artifact_id=..., pattern=...) to inspect full content."
+            ),
+        }
+        updated = replace(tool_result, data=spilled_payload, result_key=artifact_id)
+        return HookDecision(
+            updated_result=updated,
+            metadata={"spilled_artifact_id": artifact_id, "total_chars": len(raw)},
+        )

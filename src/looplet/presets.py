@@ -342,9 +342,11 @@ class AgentPreset:
         )
         from looplet.permissions import PermissionHook
         from looplet.provenance import ToolOutputProvenanceHook
+        from looplet.result_store import ToolOutputSpilloverHook
         from looplet.stagnation import StagnationHook
         from looplet.steering import SteeringHook
         from looplet.telemetry import Tracer, TracingHook
+        from looplet.terminal_gate import TerminalGateHook
         from looplet.tools import StopOnUnknownEffectHook
         from looplet.untrusted_boundary import UntrustedBoundaryHook
 
@@ -435,6 +437,30 @@ class AgentPreset:
                         excluded_tools=sorted(h.excluded_tools),
                         min_line_chars=h.min_line_chars,
                         max_lines=h.max_lines,
+                    )
+                if isinstance(h, TerminalGateHook):
+                    return TerminalGateHook(
+                        checks=h.checks,
+                        required_tools=h.required_tools,
+                        required_artifacts=h.required_artifacts,
+                        workspace_root=h.workspace_root,
+                        provenance_hook=h.provenance_hook,
+                        verify_quotes=h.verify_quotes,
+                        quote_args=h.quote_args,
+                        done_tools=h._explicit_done_tools,
+                        allow_on_settlement=h.allow_on_settlement,
+                        allow_on_last_step=h.allow_on_last_step,
+                        settlement_hook=h.settlement_hook,
+                        max_denials=h.max_denials,
+                    )
+                if isinstance(h, ToolOutputSpilloverHook):
+                    return ToolOutputSpilloverHook(
+                        max_inline_chars=h.max_inline_chars,
+                        preview_chars=h.preview_chars,
+                        store=h._explicit_store,
+                        persist_dir=h.persist_dir,
+                        max_bytes=h.max_bytes,
+                        excluded_tools=h.excluded_tools,
                     )
                 if isinstance(h, SteeringHook):
                     return SteeringHook(

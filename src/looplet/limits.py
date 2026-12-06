@@ -394,6 +394,8 @@ class SettlementHook:
 
     def bind(self, loop_ctx: Any) -> None:
         self._loop_ctx = loop_ctx
+        if loop_ctx is not None:
+            setattr(loop_ctx, "_settling", self._settling)
         config = getattr(loop_ctx, "config", None)
         if config is not None:
             names = {
@@ -405,10 +407,18 @@ class SettlementHook:
     def pre_loop(self, state: Any, session_log: Any, context: Any) -> None:
         del state, session_log, context
         self._settling = False
+        if self._loop_ctx is not None:
+            setattr(self._loop_ctx, "_settling", False)
+
+    def _mark_settling(self) -> bool:
+        self._settling = True
+        if self._loop_ctx is not None:
+            setattr(self._loop_ctx, "_settling", True)
+        return True
 
     def _should_settle(self, state: Any) -> bool:
         if self._settling:
-            return True
+            return self._mark_settling()
 
         remaining_steps = getattr(state, "budget_remaining", None)
         if (
@@ -416,8 +426,7 @@ class SettlementHook:
             and type(remaining_steps) is int
             and remaining_steps <= self.reserve_steps
         ):
-            self._settling = True
-            return True
+            return self._mark_settling()
 
         config = getattr(self._loop_ctx, "config", None) if self._loop_ctx is not None else None
         budget = getattr(config, "resource_budget", None) if config is not None else None
@@ -428,8 +437,7 @@ class SettlementHook:
                 and type(rem_calls) is int
                 and rem_calls <= self.reserve_calls
             ):
-                self._settling = True
-                return True
+                return self._mark_settling()
             max_toks = getattr(budget, "max_tokens", None)
             tot_toks = getattr(budget, "total_tokens", None)
             if (
@@ -438,16 +446,14 @@ class SettlementHook:
                 and type(tot_toks) is int
                 and (max_toks - tot_toks) <= self.reserve_tokens
             ):
-                self._settling = True
-                return True
+                return self._mark_settling()
             deadline = getattr(budget, "deadline", None)
             if (
                 self.reserve_seconds > 0
                 and isinstance(deadline, (int, float))
                 and (float(deadline) - time.monotonic()) <= self.reserve_seconds
             ):
-                self._settling = True
-                return True
+                return self._mark_settling()
 
         if self.reserve_calls > 0:
             meta = getattr(state, "metadata", None)
@@ -461,8 +467,7 @@ class SettlementHook:
                         and type(used_calls) is int
                         and (max_calls - used_calls) <= self.reserve_calls
                     ):
-                        self._settling = True
-                        return True
+                        return self._mark_settling()
 
         if self.reserve_seconds > 0:
             envelope = (
@@ -475,8 +480,7 @@ class SettlementHook:
                 isinstance(deadline_at, (int, float))
                 and (float(deadline_at) - time.time()) <= self.reserve_seconds
             ):
-                self._settling = True
-                return True
+                return self._mark_settling()
 
         return False
 

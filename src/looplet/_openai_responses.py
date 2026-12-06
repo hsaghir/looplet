@@ -1074,7 +1074,7 @@ class OpenAIResponsesBackend(_ConversationBackend):
                     prev_id = self._previous_response_id
                     use_prev = True
                     persisted_prefix = list(self._direct_items)
-                elif stateless and self._direct_items:
+                elif stateless and self._pending_tool_outputs and self._direct_items:
                     # Pair only answered function_calls on stateless direct replay
                     answered = {
                         it.get("call_id")
@@ -1092,6 +1092,14 @@ class OpenAIResponsesBackend(_ConversationBackend):
                     persisted_prefix = list(self._direct_items)
                 else:
                     full_items = self._translate_responses_incremental(None, prompt)
+                    if images:
+                        full_items = [
+                            {
+                                "type": "message",
+                                "role": "user",
+                                "content": self._image_content_parts(prompt, images),
+                            }
+                        ]
                     input_payload = self._inject_reasoning_for_replay(full_items)
                     prev_id = None
                     use_prev = False
@@ -1105,9 +1113,6 @@ class OpenAIResponsesBackend(_ConversationBackend):
             )
             persisted_len = len(full_items) - int(has_transient_turn_update)
             if images and persisted_len > 0:
-                content_parts: list[dict[str, Any]] = [{"type": "input_text", "text": prompt}]
-                for img in images:
-                    content_parts.append({"type": "input_image", "image_url": img})
                 last_persisted = full_items[persisted_len - 1]
                 target_idx = (
                     persisted_len - 1
@@ -1118,7 +1123,7 @@ class OpenAIResponsesBackend(_ConversationBackend):
                 full_items[target_idx] = {
                     "type": "message",
                     "role": "user",
-                    "content": content_parts,
+                    "content": self._image_content_parts(prompt, images),
                 }
 
             persisted_prefix = full_items[:persisted_len]
@@ -1278,6 +1283,74 @@ class OpenAIResponsesBackend(_ConversationBackend):
         attempt.update(status="completed", response_id=getattr(response, "id", None))
         return response
 
+    def _is_isolated_generate(self, stateless: bool) -> bool:
+        if stateless:
+            return True
+        with self._cursor_lock:
+            if getattr(self, "_conversation_input", None) is not None or self._pending_tool_outputs:
+                return False
+            active_cursor = (
+                self._response_cursors.get(self._previous_response_id, ())
+                if self._previous_response_id is not None
+                else ()
+            )
+            unanswered: set[str] = set()
+            has_anon_call = False
+            for item in active_cursor:
+                itype = item.get("type")
+                if itype == "function_call":
+                    cid = item.get("call_id")
+                    if isinstance(cid, str) and cid:
+                        unanswered.add(cid)
+                    else:
+                        has_anon_call = True
+                elif itype == "function_call_output":
+                    cid = item.get("call_id")
+                    if isinstance(cid, str) and cid:
+                        unanswered.discard(cid)
+            return has_anon_call or bool(unanswered)
+
+    @staticmethod
+    def _image_content_parts(prompt: str, images: Sequence[str]) -> list[dict[str, Any]]:
+        parts: list[dict[str, Any]] = [{"type": "input_text", "text": prompt}]
+        for img in images:
+            parts.append({"type": "input_image", "image_url": img})
+        return parts
+
+    def _build_stateless_text_kwargs(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int | None,
+        system_prompt: str,
+        temperature: float | None,
+        images: Sequence[str] | None,
+    ) -> dict[str, Any]:
+        input_value: Any = prompt
+        if images:
+            input_value = [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": self._image_content_parts(prompt, images),
+                }
+            ]
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "input": input_value,
+            "store": False,
+        }
+        if not self._reasoning_effort and temperature is not None:
+            kwargs["temperature"] = temperature
+        if self._reasoning_effort:
+            kwargs["reasoning"] = {"effort": self._reasoning_effort}
+        if system_prompt:
+            kwargs["instructions"] = system_prompt
+        _mt = _resolve_max_tokens(max_tokens, self._default_max_tokens)
+        if _mt is not None:
+            kwargs["max_output_tokens"] = _mt
+        return kwargs
+
     def generate(
         self,
         prompt: str,
@@ -1288,15 +1361,7 @@ class OpenAIResponsesBackend(_ConversationBackend):
         images: Sequence[str] | None = None,
         stateless: bool = False,
     ) -> str:
-        # Keep tool-internal stateless text reviews isolated from an active native-tool cursor.
-        with self._cursor_lock:
-            active_cursor = (
-                self._response_cursors.get(self._previous_response_id, ())
-                if self._previous_response_id is not None
-                else ()
-            )
-            has_tool_cursor = any(it.get("type") == "function_call" for it in active_cursor)
-        isolated = stateless or has_tool_cursor
+        isolated = self._is_isolated_generate(stateless)
         if self._transport == "websocket" and not isolated:
             return "".join(
                 self.stream(
@@ -1309,20 +1374,13 @@ class OpenAIResponsesBackend(_ConversationBackend):
             )
         self.last_request_attempts = []
         if isolated:
-            kwargs: dict[str, Any] = {
-                "model": self._model,
-                "input": prompt,
-                "store": False,
-            }
-            if not self._reasoning_effort and temperature is not None:
-                kwargs["temperature"] = temperature
-            if self._reasoning_effort:
-                kwargs["reasoning"] = {"effort": self._reasoning_effort}
-            if system_prompt:
-                kwargs["instructions"] = system_prompt
-            _mt = _resolve_max_tokens(max_tokens, self._default_max_tokens)
-            if _mt is not None:
-                kwargs["max_output_tokens"] = _mt
+            kwargs = self._build_stateless_text_kwargs(
+                prompt,
+                max_tokens=max_tokens,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                images=images,
+            )
             response = self._execute_responses_create(kwargs)
             _capture_response(self, response)
             return _responses_output_text(response)
@@ -1434,7 +1492,9 @@ class OpenAIResponsesBackend(_ConversationBackend):
         else:
             self.last_stop_reason = "stop"
         text = "".join(chunks)
-        self._commit_responses_cursor(cursor_state, _event_field(final_response, "id"), text=text)
+        self._commit_responses_cursor(
+            cursor_state, _event_field(final_response, "id"), text=text, response=final_response
+        )
 
     def _record_responses_stream_error(self, exc: BaseException) -> None:
         partial_chunk = getattr(exc, "_looplet_partial_chunk", None)
@@ -1520,7 +1580,7 @@ class OpenAIResponsesBackend(_ConversationBackend):
         elif stop_reason is not None:
             self.last_stop_reason = stop_reason
         self._commit_responses_cursor(
-            cursor_state, _event_field(final_response, "id"), blocks=blocks
+            cursor_state, _event_field(final_response, "id"), blocks=blocks, response=final_response
         )
         return blocks
 
@@ -1579,7 +1639,12 @@ class OpenAIResponsesBackend(_ConversationBackend):
                     raise
             _capture_response(self, response)
             blocks = _responses_output_to_blocks(response)
-            if blocks or attempt_idx >= retries or self.last_stop_reason == "refusal":
+            if (
+                blocks
+                or attempt_idx >= retries
+                or self.last_stop_reason == "refusal"
+                or single_model_request_active()
+            ):
                 self._commit_responses_cursor(
                     cursor_state, getattr(response, "id", None), blocks=blocks, response=response
                 )
@@ -1766,6 +1831,21 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
             return res
         return None
 
+    async def _execute_responses_create_async(self, kwargs: dict[str, Any]) -> Any:
+        self._prepare_and_begin(kwargs)
+        attempt: dict[str, Any] = {
+            "stateless": "previous_response_id" not in kwargs,
+            "status": "started",
+        }
+        self.last_request_attempts.append(attempt)
+        try:
+            response = await self._request_client().responses.create(**kwargs)
+        except Exception as exc:
+            attempt.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+            raise
+        attempt.update(status="completed", response_id=getattr(response, "id", None))
+        return response
+
     async def generate(  # type: ignore[override]
         self,
         prompt: str,
@@ -1774,8 +1854,10 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         system_prompt: str = "",
         temperature: float | None = None,
         images: Sequence[str] | None = None,
+        stateless: bool = False,
     ) -> str:
-        if self._transport == "websocket":
+        isolated = self._is_isolated_generate(stateless)
+        if self._transport == "websocket" and not isolated:
             parts: list[str] = []
             async for chunk in self.stream(
                 prompt,
@@ -1786,6 +1868,18 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
             ):
                 parts.append(chunk)
             return "".join(parts)
+        self.last_request_attempts = []
+        if isolated:
+            kwargs = self._build_stateless_text_kwargs(
+                prompt,
+                max_tokens=max_tokens,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                images=images,
+            )
+            response = await self._execute_responses_create_async(kwargs)
+            _capture_response(self, response)
+            return _responses_output_text(response)
         kwargs, cursor_state = self._build_responses_kwargs(
             prompt,
             tools=None,
@@ -1794,9 +1888,8 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
             temperature=temperature,
             images=images,
         )
-        self._prepare_and_begin(kwargs)
         try:
-            response = await self._request_client().responses.create(**kwargs)
+            response = await self._execute_responses_create_async(kwargs)
         except Exception as exc:
             if self._recover_lost_previous_response(kwargs, exc):
                 kwargs, cursor_state = self._build_responses_kwargs(
@@ -1808,13 +1901,14 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
                     images=images,
                     stateless=True,
                 )
-                self._prepare_and_begin(kwargs)
-                response = await self._request_client().responses.create(**kwargs)
+                response = await self._execute_responses_create_async(kwargs)
             else:
                 raise
         _capture_response(self, response)
         text = _responses_output_text(response)
-        self._commit_responses_cursor(cursor_state, getattr(response, "id", None), text=text)
+        self._commit_responses_cursor(
+            cursor_state, getattr(response, "id", None), text=text, response=response
+        )
         return text
 
     async def stream(  # type: ignore[override]
@@ -1894,7 +1988,9 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         else:
             self.last_stop_reason = "stop"
         text = "".join(chunks)
-        self._commit_responses_cursor(cursor_state, _event_field(final_response, "id"), text=text)
+        self._commit_responses_cursor(
+            cursor_state, _event_field(final_response, "id"), text=text, response=final_response
+        )
 
     async def stream_with_tools(  # type: ignore[override]
         self,
@@ -1965,7 +2061,7 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         elif stop_reason is not None:
             self.last_stop_reason = stop_reason
         self._commit_responses_cursor(
-            cursor_state, _event_field(final_response, "id"), blocks=blocks
+            cursor_state, _event_field(final_response, "id"), blocks=blocks, response=final_response
         )
         return blocks
 
@@ -1995,33 +2091,46 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
                 on_tool_call=on_tool_call,
             )
         del cache_breakpoints
-        kwargs, cursor_state = self._build_responses_kwargs(
-            prompt,
-            tools=tools,
-            max_tokens=max_tokens,
-            system_prompt=system_prompt,
-            temperature=temperature,
-            images=images,
-        )
-        self._prepare_and_begin(kwargs)
-        try:
-            response = await self._request_client().responses.create(**kwargs)
-        except Exception as exc:
-            if self._recover_lost_previous_response(kwargs, exc):
-                kwargs, cursor_state = self._build_responses_kwargs(
-                    prompt,
-                    tools=tools,
-                    max_tokens=max_tokens,
-                    system_prompt=system_prompt,
-                    temperature=temperature,
-                    images=images,
-                    stateless=True,
+        import asyncio  # noqa: PLC0415
+
+        self.last_request_attempts = []
+        retries = self._retry_empty_completions
+        for attempt_idx in range(retries + 1):
+            kwargs, cursor_state = self._build_responses_kwargs(
+                prompt,
+                tools=tools,
+                max_tokens=max_tokens,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                images=images,
+            )
+            try:
+                response = await self._execute_responses_create_async(kwargs)
+            except Exception as exc:
+                if self._recover_lost_previous_response(kwargs, exc):
+                    kwargs, cursor_state = self._build_responses_kwargs(
+                        prompt,
+                        tools=tools,
+                        max_tokens=max_tokens,
+                        system_prompt=system_prompt,
+                        temperature=temperature,
+                        images=images,
+                        stateless=True,
+                    )
+                    response = await self._execute_responses_create_async(kwargs)
+                else:
+                    raise
+            _capture_response(self, response)
+            blocks = _responses_output_to_blocks(response)
+            if (
+                blocks
+                or attempt_idx >= retries
+                or self.last_stop_reason == "refusal"
+                or single_model_request_active()
+            ):
+                self._commit_responses_cursor(
+                    cursor_state, getattr(response, "id", None), blocks=blocks, response=response
                 )
-                self._prepare_and_begin(kwargs)
-                response = await self._request_client().responses.create(**kwargs)
-            else:
-                raise
-        _capture_response(self, response)
-        blocks = _responses_output_to_blocks(response)
-        self._commit_responses_cursor(cursor_state, getattr(response, "id", None), blocks=blocks)
-        return blocks
+                return blocks
+            await asyncio.sleep(0.5 * (attempt_idx + 1))
+        return []

@@ -712,9 +712,8 @@ class AgentRuntime:
         future.add_done_callback(finished)
         return handle
 
-    def resume(
+    def _prepare_resume_cp(
         self,
-        llm: Any,
         source: Checkpoint | Any,
         *,
         key: str | None = None,
@@ -725,10 +724,7 @@ class AgentRuntime:
         input_event: dict[str, Any] | str | None = None,
         inject_message: str | None = None,
         max_steps: int | None = None,
-        task: Any = None,
-        extra_hooks: Iterable[Any] = (),
-    ) -> RunResult:
-        """Resume a suspended or stopped checkpoint with optional host wake-up input."""
+    ) -> tuple[Checkpoint, RunEnvelope]:
         resumed_cp = prepare_resume(
             source,
             key=key,
@@ -762,6 +758,36 @@ class AgentRuntime:
             if isinstance(resumed_cp.run_envelope, dict)
             else self._new_envelope()
         )
+        return resumed_cp, envelope
+
+    def resume(
+        self,
+        llm: Any,
+        source: Checkpoint | Any,
+        *,
+        key: str | None = None,
+        step_number: int | None = None,
+        source_run_id: str | None = None,
+        new_run_id: str | None = None,
+        approval_decision: dict[str, Any] | str | None = None,
+        input_event: dict[str, Any] | str | None = None,
+        inject_message: str | None = None,
+        max_steps: int | None = None,
+        task: Any = None,
+        extra_hooks: Iterable[Any] = (),
+    ) -> RunResult:
+        """Resume a suspended or stopped checkpoint with optional host wake-up input."""
+        resumed_cp, envelope = self._prepare_resume_cp(
+            source,
+            key=key,
+            step_number=step_number,
+            source_run_id=source_run_id,
+            new_run_id=new_run_id,
+            approval_decision=approval_decision,
+            input_event=input_event,
+            inject_message=inject_message,
+            max_steps=max_steps,
+        )
         with self._lock:
             self._ensure_open()
             old_checkpoint = self.preset.config.initial_checkpoint
@@ -771,6 +797,49 @@ class AgentRuntime:
                 self.preset.config.max_steps = max_steps
         try:
             return self.run(llm, task=task, envelope=envelope, extra_hooks=extra_hooks)
+        finally:
+            with self._lock:
+                self.preset.config.initial_checkpoint = old_checkpoint
+                self.preset.config.max_steps = old_max_steps
+
+    async def resume_async(
+        self,
+        llm: Any,
+        source: Checkpoint | Any,
+        *,
+        key: str | None = None,
+        step_number: int | None = None,
+        source_run_id: str | None = None,
+        new_run_id: str | None = None,
+        approval_decision: dict[str, Any] | str | None = None,
+        input_event: dict[str, Any] | str | None = None,
+        inject_message: str | None = None,
+        max_steps: int | None = None,
+        task: Any = None,
+        extra_hooks: Iterable[Any] = (),
+    ) -> RunResult:
+        """Asynchronously resume a suspended or stopped checkpoint with optional input."""
+        resumed_cp, envelope = await _run_persistence(
+            self._prepare_resume_cp,
+            source,
+            key=key,
+            step_number=step_number,
+            source_run_id=source_run_id,
+            new_run_id=new_run_id,
+            approval_decision=approval_decision,
+            input_event=input_event,
+            inject_message=inject_message,
+            max_steps=max_steps,
+        )
+        with self._lock:
+            self._ensure_open()
+            old_checkpoint = self.preset.config.initial_checkpoint
+            old_max_steps = self.preset.config.max_steps
+            self.preset.config.initial_checkpoint = resumed_cp
+            if max_steps is not None:
+                self.preset.config.max_steps = max_steps
+        try:
+            return await self.run_async(llm, task=task, envelope=envelope, extra_hooks=extra_hooks)
         finally:
             with self._lock:
                 self.preset.config.initial_checkpoint = old_checkpoint

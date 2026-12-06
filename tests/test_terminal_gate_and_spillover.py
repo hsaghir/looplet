@@ -384,3 +384,92 @@ def test_builtin_artifact_tools_fork_remapping_and_persist_dir_precedence(
     art_id = res.steps[0].tool_result.data["artifact_id"]
     persisted_store = FileToolResultStore(str(artifact_dir))
     assert "NEEDLE_PERSIST=999" in persisted_store.read_result(art_id)["content"]
+
+
+def test_hook_reuse_resets_bound_store_and_workspace_root(tmp_path: Path) -> None:
+    """Reusing ToolOutputSpilloverHook and TerminalGateHook across runs rebinds cleanly."""
+    ws1 = tmp_path / "ws1"
+    ws2 = tmp_path / "ws2"
+    ws1.mkdir()
+    ws2.mkdir()
+    (ws1 / "proof.txt").write_text("ok1", encoding="utf-8")
+
+    @tool
+    def emit(tag: str) -> str:
+        return f"{tag}:" + ("y" * 200)
+
+    spill = ToolOutputSpilloverHook(max_inline_chars=80, preview_chars=30)
+    gate = TerminalGateHook(required_artifacts=("proof.txt",))
+
+    # Run 1: default persistence (_AutomaticResultStore in run1) + ws1 (has proof.txt)
+    reg1 = tools_from([emit], include_done=True, include_artifact_tools=True)
+    reg1.set_resources({"workspace_root": str(ws1)})
+    res1 = run_result(
+        MockLLMBackend(
+            [
+                json.dumps({"tool": "emit", "args": {"tag": "run1"}}),
+                json.dumps({"tool": "done", "args": {"summary": "done1"}}),
+            ],
+            cycle=False,
+        ),
+        "Run 1",
+        reg1,
+        config=LoopConfig(max_steps=4, use_native_tools=False, run_dir=str(tmp_path / "r1")),
+        hooks=[spill, gate],
+    )
+    assert res1.completed is True
+    assert gate.denial_count == 0
+    assert spill._active_store is None
+    assert gate.workspace_root is None
+
+    # Run 2: fresh custom store in reg2 + ws2 (missing proof.txt initially -> blocks done!)
+    store2 = FileToolResultStore(str(tmp_path / "custom-store2"))
+    reg2 = tools_from([emit], include_done=True, include_artifact_tools=True)
+    reg2.set_resources({"workspace_root": str(ws2), "tool_result_store": store2})
+
+    @tool
+    def write_proof() -> dict[str, bool]:
+        (ws2 / "proof.txt").write_text("ok2", encoding="utf-8")
+        return {"wrote": True}
+
+    reg2.register(write_proof)
+
+    class DynamicRun2(MockLLMBackend):
+        def __init__(self) -> None:
+            super().__init__([], cycle=False)
+            self.turn = 0
+
+        def generate(self, prompt: str, **kwargs: Any) -> str:
+            self.turn += 1
+            if self.turn == 1:
+                return json.dumps({"tool": "emit", "args": {"tag": "run2"}})
+            if self.turn == 2:
+                import re
+
+                m = re.search(r"sha256:[a-f0-9]{64}", prompt)
+                assert m is not None
+                return json.dumps(
+                    {
+                        "tool": "read_artifact_slice",
+                        "args": {"artifact_id": m.group(0), "offset": 0, "limit": 20},
+                    }
+                )
+            if self.turn == 3:
+                return json.dumps({"tool": "done", "args": {"summary": "premature"}})
+            if self.turn == 4:
+                return json.dumps({"tool": "write_proof", "args": {}})
+            return json.dumps({"tool": "done", "args": {"summary": "done2"}})
+
+    res2 = run_result(
+        DynamicRun2(),
+        "Run 2",
+        reg2,
+        config=LoopConfig(max_steps=6, use_native_tools=False, disabled_defaults=("persistence",)),
+        hooks=[spill, gate],
+    )
+    assert res2.completed is True
+    assert gate.denial_count == 1
+    assert res2.steps[1].tool_result.error is None
+    assert "run2:" in res2.steps[1].tool_result.data["content"]
+    assert res2.steps[2].tool_result.error is not None
+    assert "proof.txt" in res2.steps[2].tool_result.error

@@ -675,24 +675,28 @@ class ToolOutputSpilloverHook:
                 getattr(config, "done_tool", "done"),
                 *(getattr(config, "done_tools", ()) or ()),
             }
-            self._terminal_tools = frozenset(str(n) for n in names if n)
+            self._terminal_tools = frozenset(str(n) for n in names if n) or frozenset({"done"})
+        else:
+            self._terminal_tools = frozenset({"done"})
         self._ensure_store()
 
     def on_loop_end(self, state: Any, session_log: Any, context: Any, llm: Any) -> int:
         del state, session_log, context, llm
+        resources = getattr(self._loop_ctx, "resources", None)
         if self._temp_dir is not None:
             try:
                 self._temp_dir.cleanup()
             except OSError:
                 pass
             self._temp_dir = None
-            resources = getattr(self._loop_ctx, "resources", None)
             if (
                 isinstance(resources, dict)
                 and resources.get("tool_result_store") is self._active_store
             ):
                 resources.pop("tool_result_store", None)
-            self._active_store = self._explicit_store
+        self._active_store = self._explicit_store
+        self._loop_ctx = None
+        self._terminal_tools = frozenset({"done"})
         return 0
 
     def post_dispatch(

@@ -110,9 +110,10 @@ class TerminalGateHook:
         self.required_artifacts: tuple[str, ...] = tuple(
             str(a).strip() for a in required_artifacts if str(a).strip()
         )
-        self.workspace_root: Path | None = (
+        self._explicit_workspace_root: Path | None = (
             Path(workspace_root).resolve() if workspace_root is not None else None
         )
+        self.workspace_root: Path | None = self._explicit_workspace_root
         self.provenance_hook = provenance_hook
         self.verify_quotes = bool(verify_quotes or provenance_hook is not None or quote_args)
         self.quote_args: tuple[str, ...] = tuple(
@@ -163,21 +164,41 @@ class TerminalGateHook:
     def bind(self, loop_ctx: Any) -> None:
         self._loop_ctx = loop_ctx
         config = getattr(loop_ctx, "config", None)
-        if config is not None and self._explicit_done_tools is None:
-            names = {
-                getattr(config, "done_tool", "done"),
-                *(getattr(config, "done_tools", ()) or ()),
-            }
-            self._terminal_tools = frozenset(str(n) for n in names if n)
-        if self.workspace_root is None and config is not None:
-            ep = getattr(config, "execution_policy", None)
-            ws_root = getattr(ep, "workspace_root", None) if ep is not None else None
+        if self._explicit_done_tools is None:
+            if config is not None:
+                names = {
+                    getattr(config, "done_tool", "done"),
+                    *(getattr(config, "done_tools", ()) or ()),
+                }
+                self._terminal_tools = frozenset(str(n) for n in names if n) or frozenset({"done"})
+            else:
+                self._terminal_tools = frozenset({"done"})
+        if self._explicit_workspace_root is None:
+            ws_root = None
+            if config is not None:
+                ep = getattr(config, "execution_policy", None)
+                ws_root = getattr(ep, "workspace_root", None) if ep is not None else None
+            if ws_root is None:
+                resources = getattr(loop_ctx, "resources", None)
+                if isinstance(resources, dict):
+                    ws_root = resources.get("workspace_root")
             if isinstance(ws_root, Path) or (isinstance(ws_root, str) and ws_root.strip()):
                 self.workspace_root = Path(ws_root).resolve()
+            else:
+                self.workspace_root = None
 
     def pre_loop(self, state: Any, session_log: Any, context: Any) -> None:
         del state, session_log, context
         self._denials = 0
+
+    def on_loop_end(self, state: Any, session_log: Any, context: Any, llm: Any) -> int:
+        del state, session_log, context, llm
+        self._loop_ctx = None
+        if self._explicit_workspace_root is None:
+            self.workspace_root = None
+        if self._explicit_done_tools is None:
+            self._terminal_tools = frozenset({"done"})
+        return 0
 
     def _is_settling(self, state: Any) -> bool:
         if self.settlement_hook is not None:

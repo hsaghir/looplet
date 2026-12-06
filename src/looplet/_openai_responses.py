@@ -5,6 +5,8 @@ from __future__ import annotations
 import inspect
 import json
 import threading
+import time
+from copy import deepcopy
 from typing import Any, AsyncGenerator, Callable, Generator, Literal, Sequence
 
 from looplet._backend_common import (
@@ -201,7 +203,7 @@ def _responses_output_to_blocks(response: Any) -> list[dict[str, Any]]:
             ) or []
             for part in content_list:
                 ptype = part.get("type") if isinstance(part, dict) else getattr(part, "type", None)
-                if ptype in {"output_text", "text"}:
+                if ptype in {"output_text", "text", None}:
                     text = (
                         part.get("text") if isinstance(part, dict) else getattr(part, "text", None)
                     )
@@ -247,12 +249,22 @@ def _responses_output_to_blocks(response: Any) -> list[dict[str, Any]]:
 
 
 def _is_lost_previous_response_error(exc: BaseException) -> bool:
+    status_code = getattr(exc, "status_code", None)
     text = str(exc).lower()
     return (
         "unknown previous_response_id" in text
         or "previous_response_not_found" in text
         or ("previous_response_id" in text and ("not found" in text or "404" in text))
         or ("no tool call found" in text and "output" in text)
+        or (
+            status_code == 500
+            and (
+                "internal server error" in text
+                or "server error" in text
+                or "error code: 500" in text
+                or not text
+            )
+        )
     )
 
 
@@ -660,10 +672,16 @@ class OpenAIResponsesBackend(_ConversationBackend):
         store: bool = True,
         transport: Literal["http", "websocket"] = "http",
         request_options: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
+        retry_empty_completions: int = 0,
     ) -> None:
         if transport not in {"http", "websocket"}:
             raise ValueError(f"Unsupported Responses transport: {transport!r}")
+        if type(retry_empty_completions) is not int or retry_empty_completions < 0:
+            raise ValueError("retry_empty_completions must be a nonnegative integer")
         self.configure_request_options(request_options)
+        self._base_url = base_url
+        self._api_key = api_key
         if client is None:
             from openai import OpenAI  # noqa: PLC0415
 
@@ -680,6 +698,8 @@ class OpenAIResponsesBackend(_ConversationBackend):
         self._use_previous_response_id = use_previous_response_id
         self._store = store
         self._transport: Literal["http", "websocket"] = transport
+        self._reasoning_effort = reasoning_effort
+        self._retry_empty_completions = retry_empty_completions
         self._ws_lock = threading.RLock()
         self._ws_manager: Any = None
         self._ws_conn: Any = None
@@ -687,10 +707,97 @@ class OpenAIResponsesBackend(_ConversationBackend):
         self._previous_response_id: str | None = None
         self._synced_item_count: int = 0
         self._response_cursors: dict[str, list[dict[str, Any]]] = {}
+        self._reasoning_by_call_id: dict[str, list[dict[str, Any]]] = {}
+        self._reasoning_by_text: dict[str, list[dict[str, Any]]] = {}
+        self._pending_tool_outputs: list[dict[str, Any]] = []
+        self._direct_items: list[dict[str, Any]] = []
         self._cached_resp_prompt: str | None = None
         self._cached_resp_msgs: list[dict[str, Any]] = []
         self._cached_resp_items: list[dict[str, Any]] = []
         self.last_usage: dict[str, int] = {}
+        self.last_request_attempts: list[dict[str, Any]] = []
+        self.request_attempt_callback: Callable[[], None] | None = None
+
+    @property
+    def supports_stateless_text_generation(self) -> bool:
+        """Isolated text helpers run statelessly without mutating native-tool cursors."""
+        return True
+
+    def set_request_attempt_callback(self, callback: Callable[[], None] | None) -> None:
+        self.request_attempt_callback = callback
+
+    def new_run_backend(self) -> "OpenAIResponsesBackend":
+        """Create a fresh isolated backend sharing provider configuration and empty state."""
+        clone = type(self)(
+            self._client,
+            model=self._model,
+            default_max_tokens=self._default_max_tokens,
+            base_url=self._base_url,
+            api_key=self._api_key,
+            tool_choice=self._tool_choice,
+            use_previous_response_id=self._use_previous_response_id,
+            store=self._store,
+            transport=self._transport,
+            request_options=deepcopy(getattr(self, "_request_options", {}) or None),
+            reasoning_effort=self._reasoning_effort,
+            retry_empty_completions=self._retry_empty_completions,
+        )
+        return clone
+
+    def checkpoint_state(self) -> dict[str, Any]:
+        """Serialize Responses chaining cursors and encrypted reasoning for durable resume."""
+        with self._cursor_lock:
+            return {
+                "schema": "looplet.openai_responses.v1",
+                "model": self._model,
+                "previous_response_id": self._previous_response_id,
+                "synced_item_count": self._synced_item_count,
+                "response_cursors": deepcopy(self._response_cursors),
+                "reasoning_by_call_id": deepcopy(self._reasoning_by_call_id),
+            }
+
+    def restore_checkpoint_state(self, state: dict[str, Any]) -> None:
+        """Restore valid serialized Responses state, safely discarding malformed entries."""
+        if not isinstance(state, dict):
+            self.reset_conversation()
+            return
+        prev_id = state.get("previous_response_id")
+        if prev_id is not None and (not isinstance(prev_id, str) or not prev_id):
+            self.reset_conversation()
+            return
+        raw_cursors = state.get("response_cursors")
+        valid_cursors: dict[str, list[dict[str, Any]]] = {}
+        if isinstance(raw_cursors, dict):
+            for rid, items in raw_cursors.items():
+                if (
+                    isinstance(rid, str)
+                    and rid
+                    and isinstance(items, list)
+                    and all(
+                        isinstance(it, dict) and isinstance(it.get("type"), str) for it in items
+                    )
+                ):
+                    valid_cursors[rid] = deepcopy(items)
+        raw_reasoning = state.get("reasoning_by_call_id")
+        valid_reasoning: dict[str, list[dict[str, Any]]] = {}
+        if isinstance(raw_reasoning, dict):
+            for cid, ritems in raw_reasoning.items():
+                if (
+                    isinstance(cid, str)
+                    and cid
+                    and isinstance(ritems, list)
+                    and all(isinstance(it, dict) and it.get("type") == "reasoning" for it in ritems)
+                ):
+                    valid_reasoning[cid] = deepcopy(ritems)
+        synced = state.get("synced_item_count", 0)
+        if type(synced) is not int or synced < 0:
+            synced = 0
+        with self._cursor_lock:
+            self._clear_responses_cursor_locked()
+            self._previous_response_id = prev_id
+            self._synced_item_count = synced
+            self._response_cursors = valid_cursors
+            self._reasoning_by_call_id = valid_reasoning
 
     @property
     def transport(self) -> Literal["http", "websocket"]:
@@ -760,9 +867,127 @@ class OpenAIResponsesBackend(_ConversationBackend):
         self._previous_response_id = None
         self._synced_item_count = 0
         self._response_cursors.clear()
+        self._reasoning_by_call_id.clear()
+        self._reasoning_by_text.clear()
+        self._pending_tool_outputs.clear()
+        self._direct_items.clear()
         self._cached_resp_prompt = None
         self._cached_resp_msgs = []
         self._cached_resp_items = []
+
+    def record_tool_result(
+        self,
+        call_id: Any,
+        data: Any,
+        error: str | None = None,
+        *,
+        metadata: dict[str, Any] | None = None,
+        result_key: str | None = None,
+        warnings: list[str] | None = None,
+    ) -> None:
+        """Record a tool output for direct callers not using ``set_conversation_input``."""
+        del metadata, result_key, warnings
+        if hasattr(data, "to_full_dict") and hasattr(call_id, "call_id"):
+            error = getattr(data, "error", error)
+            data = getattr(data, "data", data)
+            call_id = getattr(call_id, "call_id", call_id)
+        cid = str(call_id or "")
+        if not cid:
+            return
+        with self._cursor_lock:
+            has_call = any(
+                it.get("type") == "function_call" and it.get("call_id") == cid
+                for it in self._direct_items
+            )
+            has_out = any(
+                it.get("type") == "function_call_output" and it.get("call_id") == cid
+                for it in self._direct_items
+            )
+            if not has_call or has_out:
+                return
+            payload: Any = {"error": error, "data": data} if error else data
+            item = {
+                "type": "function_call_output",
+                "call_id": cid,
+                "output": json.dumps(payload, ensure_ascii=False, default=str),
+            }
+            self._pending_tool_outputs.append(item)
+            self._direct_items.append(item)
+
+    def record_tool_receipt(self, call: Any, result: Any) -> None:
+        """Alias forwarding a ``(ToolCall, ToolResult)`` pair to ``record_tool_result``."""
+        self.record_tool_result(call, result)
+
+    @staticmethod
+    def _extract_reasoning_items(response: Any) -> list[dict[str, Any]]:
+        """Serialize provider reasoning items (including encrypted_content) without warnings."""
+        out: list[dict[str, Any]] = []
+        for item in getattr(response, "output", None) or ():
+            itype = item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+            if itype != "reasoning":
+                continue
+            if isinstance(item, dict):
+                out.append({k: v for k, v in item.items() if k != "content" and v is not None})
+            elif hasattr(item, "model_dump"):
+                try:
+                    dumped = item.model_dump(
+                        mode="json",
+                        exclude_none=True,
+                        exclude={"content"},
+                        warnings=False,
+                    )
+                except TypeError:
+                    dumped = item.model_dump(
+                        mode="json",
+                        exclude_none=True,
+                        exclude={"content"},
+                    )
+                if isinstance(dumped, dict):
+                    out.append(dumped)
+        return out
+
+    def _inject_reasoning_for_replay(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Splice retained opaque reasoning items ahead of their assistant turn on replay."""
+        with self._cursor_lock:
+            if not self._reasoning_by_call_id and not self._reasoning_by_text:
+                return items
+            by_call = dict(self._reasoning_by_call_id)
+            by_text = dict(self._reasoning_by_text)
+        out: list[dict[str, Any]] = []
+        emitted_ids: set[str] = set()
+        for item in items:
+            itype = item.get("type")
+            if itype == "function_call":
+                cid = str(item.get("call_id") or "")
+                to_insert = []
+                for r_item in by_call.get(cid, ()):
+                    rid = str(r_item.get("id") or "")
+                    if rid and rid in emitted_ids:
+                        continue
+                    if rid:
+                        emitted_ids.add(rid)
+                    to_insert.append(deepcopy(r_item))
+                if to_insert:
+                    insert_at = len(out)
+                    while (
+                        insert_at > 0
+                        and out[insert_at - 1].get("type") == "message"
+                        and out[insert_at - 1].get("role") == "assistant"
+                    ):
+                        insert_at -= 1
+                    out[insert_at:insert_at] = to_insert
+            elif itype == "message" and item.get("role") == "assistant":
+                content = item.get("content")
+                if isinstance(content, str) and content in by_text:
+                    for r_item in by_text[content]:
+                        rid = str(r_item.get("id") or "")
+                        if rid and rid in emitted_ids:
+                            continue
+                        if rid:
+                            emitted_ids.add(rid)
+                        out.append(deepcopy(r_item))
+            out.append(item)
+        return out
 
     def reset_conversation(self) -> None:
         with self._cursor_lock:
@@ -815,7 +1040,11 @@ class OpenAIResponsesBackend(_ConversationBackend):
 
     def apply_context_compaction(self, snapshot: dict[str, Any]) -> bool:
         with self._cursor_lock:
+            preserved_call_reasoning = dict(self._reasoning_by_call_id)
+            preserved_text_reasoning = dict(self._reasoning_by_text)
             self._clear_responses_cursor_locked()
+            self._reasoning_by_call_id.update(preserved_call_reasoning)
+            self._reasoning_by_text.update(preserved_text_reasoning)
         self.set_conversation_input(snapshot)
         return True
 
@@ -831,65 +1060,111 @@ class OpenAIResponsesBackend(_ConversationBackend):
         stateless: bool = False,
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         snapshot = getattr(self, "_conversation_input", None)
-        full_items = self._translate_responses_incremental(snapshot, prompt)
-        has_transient_turn_update = bool(
-            isinstance(snapshot, dict)
-            and isinstance(snapshot.get("turn_update"), str)
-            and snapshot["turn_update"]
-        )
-        persisted_len = len(full_items) - int(has_transient_turn_update)
-        if images and persisted_len > 0:
-            content_parts: list[dict[str, Any]] = [{"type": "input_text", "text": prompt}]
-            for img in images:
-                content_parts.append({"type": "input_image", "image_url": img})
-            last_persisted = full_items[persisted_len - 1]
-            target_idx = (
-                persisted_len - 1
-                if last_persisted.get("type") == "message" and last_persisted.get("role") == "user"
-                else 0
-            )
-            full_items[target_idx] = {"type": "message", "role": "user", "content": content_parts}
-
-        persisted_prefix = full_items[:persisted_len]
-        prev_id: str | None = None
-        synced_count = 0
-        if (
-            self._use_previous_response_id
-            and self._store
-            and not stateless
-            and snapshot is not None
-        ):
+        if snapshot is None:
             with self._cursor_lock:
-                for cand_id, cand_synced in reversed(self._response_cursors.items()):
-                    cand_len = len(cand_synced)
-                    if (
-                        cand_len > synced_count
-                        and len(full_items) > cand_len > 0
-                        and len(persisted_prefix) >= cand_len
-                        and persisted_prefix[:cand_len] == cand_synced
-                    ):
-                        prev_id = cand_id
-                        synced_count = cand_len
-        use_prev = prev_id is not None and synced_count > 0
-        if use_prev:
-            delta_items = [
-                item
-                for item in full_items[synced_count:]
-                if item.get("type") == "function_call_output"
-                or (item.get("type") == "message" and item.get("role") == "user")
-            ]
-            input_payload = delta_items or [
-                {"type": "message", "role": "user", "content": "Continue the task."}
-            ]
+                has_direct_prev = (
+                    self._use_previous_response_id
+                    and self._store
+                    and not stateless
+                    and self._previous_response_id is not None
+                    and bool(self._pending_tool_outputs)
+                )
+                if has_direct_prev:
+                    input_payload = list(self._pending_tool_outputs)
+                    prev_id = self._previous_response_id
+                    use_prev = True
+                    persisted_prefix = list(self._direct_items)
+                elif stateless and self._pending_tool_outputs and self._direct_items:
+                    # Pair only answered function_calls on stateless direct replay
+                    answered = {
+                        it.get("call_id")
+                        for it in self._direct_items
+                        if it.get("type") == "function_call_output"
+                    }
+                    replay = [
+                        it
+                        for it in self._direct_items
+                        if it.get("type") != "function_call" or it.get("call_id") in answered
+                    ]
+                    input_payload = self._inject_reasoning_for_replay(replay)
+                    prev_id = None
+                    use_prev = False
+                    persisted_prefix = list(self._direct_items)
+                else:
+                    full_items = self._translate_responses_incremental(None, prompt)
+                    if images:
+                        full_items = [
+                            {
+                                "type": "message",
+                                "role": "user",
+                                "content": self._image_content_parts(prompt, images),
+                            }
+                        ]
+                    input_payload = self._inject_reasoning_for_replay(full_items)
+                    prev_id = None
+                    use_prev = False
+                    persisted_prefix = list(full_items)
         else:
-            input_payload = full_items
+            full_items = self._translate_responses_incremental(snapshot, prompt)
+            has_transient_turn_update = bool(
+                isinstance(snapshot, dict)
+                and isinstance(snapshot.get("turn_update"), str)
+                and snapshot["turn_update"]
+            )
+            persisted_len = len(full_items) - int(has_transient_turn_update)
+            if images and persisted_len > 0:
+                last_persisted = full_items[persisted_len - 1]
+                target_idx = (
+                    persisted_len - 1
+                    if last_persisted.get("type") == "message"
+                    and last_persisted.get("role") == "user"
+                    else 0
+                )
+                full_items[target_idx] = {
+                    "type": "message",
+                    "role": "user",
+                    "content": self._image_content_parts(prompt, images),
+                }
+
+            persisted_prefix = full_items[:persisted_len]
+            prev_id = None
+            synced_count = 0
+            if self._use_previous_response_id and self._store and not stateless:
+                with self._cursor_lock:
+                    for cand_id, cand_synced in reversed(self._response_cursors.items()):
+                        cand_len = len(cand_synced)
+                        if (
+                            cand_len > synced_count
+                            and len(full_items) > cand_len > 0
+                            and len(persisted_prefix) >= cand_len
+                            and persisted_prefix[:cand_len] == cand_synced
+                        ):
+                            prev_id = cand_id
+                            synced_count = cand_len
+            use_prev = prev_id is not None and synced_count > 0
+            if use_prev:
+                delta_items = [
+                    item
+                    for item in full_items[synced_count:]
+                    if item.get("type") == "function_call_output"
+                    or (item.get("type") == "message" and item.get("role") == "user")
+                ]
+                input_payload = delta_items or [
+                    {"type": "message", "role": "user", "content": "Continue the task."}
+                ]
+            else:
+                input_payload = self._inject_reasoning_for_replay(full_items)
 
         kwargs: dict[str, Any] = {
             "model": self._model,
             "input": input_payload,
-            "temperature": temperature,
             "store": self._store,
         }
+        if not self._reasoning_effort and temperature is not None:
+            kwargs["temperature"] = temperature
+        if self._reasoning_effort:
+            kwargs["reasoning"] = {"effort": self._reasoning_effort}
+            kwargs["include"] = ["reasoning.encrypted_content"]
         if system_prompt:
             kwargs["instructions"] = system_prompt
         _mt = _resolve_max_tokens(max_tokens, self._default_max_tokens)
@@ -909,10 +1184,13 @@ class OpenAIResponsesBackend(_ConversationBackend):
         *,
         text: str | None = None,
         blocks: list[dict[str, Any]] | None = None,
+        response: Any = None,
     ) -> None:
         if not (isinstance(resp_id, str) and resp_id and self._use_previous_response_id):
             return
+        reasoning_items = self._extract_reasoning_items(response) if response is not None else []
         synced = list(persisted_prefix)
+        call_ids: list[str] = []
         if text:
             synced.append({"type": "message", "role": "assistant", "content": text})
         elif blocks:
@@ -927,10 +1205,13 @@ class OpenAIResponsesBackend(_ConversationBackend):
                         }
                     )
                 elif btype == "tool_use":
+                    cid = str(block.get("id", ""))
+                    if cid:
+                        call_ids.append(cid)
                     synced.append(
                         {
                             "type": "function_call",
-                            "call_id": block.get("id", ""),
+                            "call_id": cid,
                             "name": block.get("name", ""),
                             "arguments": json.dumps(block.get("input", {})),
                         }
@@ -938,6 +1219,23 @@ class OpenAIResponsesBackend(_ConversationBackend):
         with self._cursor_lock:
             self._previous_response_id = resp_id
             self._synced_item_count = len(synced)
+            self._pending_tool_outputs.clear()
+            self._direct_items = list(synced)
+            if reasoning_items:
+                if call_ids:
+                    for cid in call_ids:
+                        self._reasoning_by_call_id[cid] = reasoning_items
+                else:
+                    assistant_texts = [
+                        it["content"]
+                        for it in synced[len(persisted_prefix) :]
+                        if it.get("type") == "message"
+                        and it.get("role") == "assistant"
+                        and isinstance(it.get("content"), str)
+                        and it["content"]
+                    ]
+                    if assistant_texts:
+                        self._reasoning_by_text[assistant_texts[-1]] = reasoning_items
             superseded = [
                 rid
                 for rid, prev_synced in self._response_cursors.items()
@@ -970,6 +1268,89 @@ class OpenAIResponsesBackend(_ConversationBackend):
                 self._response_cursors.pop(failed_id, None)
         return not single_model_request_active()
 
+    def _execute_responses_create(self, kwargs: dict[str, Any]) -> Any:
+        self._prepare_and_begin(kwargs)
+        attempt: dict[str, Any] = {
+            "stateless": "previous_response_id" not in kwargs,
+            "status": "started",
+        }
+        self.last_request_attempts.append(attempt)
+        try:
+            response = self._request_client().responses.create(**kwargs)
+        except Exception as exc:
+            attempt.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+            raise
+        attempt.update(status="completed", response_id=getattr(response, "id", None))
+        return response
+
+    def _is_isolated_generate(self, stateless: bool) -> bool:
+        if stateless:
+            return True
+        with self._cursor_lock:
+            if getattr(self, "_conversation_input", None) is not None or self._pending_tool_outputs:
+                return False
+            active_cursor = (
+                self._response_cursors.get(self._previous_response_id, ())
+                if self._previous_response_id is not None
+                else ()
+            )
+            unanswered: set[str] = set()
+            has_anon_call = False
+            for item in active_cursor:
+                itype = item.get("type")
+                if itype == "function_call":
+                    cid = item.get("call_id")
+                    if isinstance(cid, str) and cid:
+                        unanswered.add(cid)
+                    else:
+                        has_anon_call = True
+                elif itype == "function_call_output":
+                    cid = item.get("call_id")
+                    if isinstance(cid, str) and cid:
+                        unanswered.discard(cid)
+            return has_anon_call or bool(unanswered)
+
+    @staticmethod
+    def _image_content_parts(prompt: str, images: Sequence[str]) -> list[dict[str, Any]]:
+        parts: list[dict[str, Any]] = [{"type": "input_text", "text": prompt}]
+        for img in images:
+            parts.append({"type": "input_image", "image_url": img})
+        return parts
+
+    def _build_stateless_text_kwargs(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int | None,
+        system_prompt: str,
+        temperature: float | None,
+        images: Sequence[str] | None,
+    ) -> dict[str, Any]:
+        input_value: Any = prompt
+        if images:
+            input_value = [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": self._image_content_parts(prompt, images),
+                }
+            ]
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "input": input_value,
+            "store": False,
+        }
+        if not self._reasoning_effort and temperature is not None:
+            kwargs["temperature"] = temperature
+        if self._reasoning_effort:
+            kwargs["reasoning"] = {"effort": self._reasoning_effort}
+        if system_prompt:
+            kwargs["instructions"] = system_prompt
+        _mt = _resolve_max_tokens(max_tokens, self._default_max_tokens)
+        if _mt is not None:
+            kwargs["max_output_tokens"] = _mt
+        return kwargs
+
     def generate(
         self,
         prompt: str,
@@ -978,8 +1359,10 @@ class OpenAIResponsesBackend(_ConversationBackend):
         system_prompt: str = "",
         temperature: float | None = None,
         images: Sequence[str] | None = None,
+        stateless: bool = False,
     ) -> str:
-        if self._transport == "websocket":
+        isolated = self._is_isolated_generate(stateless)
+        if self._transport == "websocket" and not isolated:
             return "".join(
                 self.stream(
                     prompt,
@@ -989,6 +1372,18 @@ class OpenAIResponsesBackend(_ConversationBackend):
                     images=images,
                 )
             )
+        self.last_request_attempts = []
+        if isolated:
+            kwargs = self._build_stateless_text_kwargs(
+                prompt,
+                max_tokens=max_tokens,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                images=images,
+            )
+            response = self._execute_responses_create(kwargs)
+            _capture_response(self, response)
+            return _responses_output_text(response)
         kwargs, cursor_state = self._build_responses_kwargs(
             prompt,
             tools=None,
@@ -997,9 +1392,8 @@ class OpenAIResponsesBackend(_ConversationBackend):
             temperature=temperature,
             images=images,
         )
-        self._prepare_and_begin(kwargs)
         try:
-            response = self._request_client().responses.create(**kwargs)
+            response = self._execute_responses_create(kwargs)
         except Exception as exc:
             if self._recover_lost_previous_response(kwargs, exc):
                 kwargs, cursor_state = self._build_responses_kwargs(
@@ -1011,13 +1405,14 @@ class OpenAIResponsesBackend(_ConversationBackend):
                     images=images,
                     stateless=True,
                 )
-                self._prepare_and_begin(kwargs)
-                response = self._request_client().responses.create(**kwargs)
+                response = self._execute_responses_create(kwargs)
             else:
                 raise
         _capture_response(self, response)
         text = _responses_output_text(response)
-        self._commit_responses_cursor(cursor_state, getattr(response, "id", None), text=text)
+        self._commit_responses_cursor(
+            cursor_state, getattr(response, "id", None), text=text, response=response
+        )
         return text
 
     def stream(
@@ -1097,7 +1492,9 @@ class OpenAIResponsesBackend(_ConversationBackend):
         else:
             self.last_stop_reason = "stop"
         text = "".join(chunks)
-        self._commit_responses_cursor(cursor_state, _event_field(final_response, "id"), text=text)
+        self._commit_responses_cursor(
+            cursor_state, _event_field(final_response, "id"), text=text, response=final_response
+        )
 
     def _record_responses_stream_error(self, exc: BaseException) -> None:
         partial_chunk = getattr(exc, "_looplet_partial_chunk", None)
@@ -1183,7 +1580,7 @@ class OpenAIResponsesBackend(_ConversationBackend):
         elif stop_reason is not None:
             self.last_stop_reason = stop_reason
         self._commit_responses_cursor(
-            cursor_state, _event_field(final_response, "id"), blocks=blocks
+            cursor_state, _event_field(final_response, "id"), blocks=blocks, response=final_response
         )
         return blocks
 
@@ -1213,36 +1610,47 @@ class OpenAIResponsesBackend(_ConversationBackend):
                 on_tool_call=on_tool_call,
             )
         del cache_breakpoints
-        kwargs, cursor_state = self._build_responses_kwargs(
-            prompt,
-            tools=tools,
-            max_tokens=max_tokens,
-            system_prompt=system_prompt,
-            temperature=temperature,
-            images=images,
-        )
-        self._prepare_and_begin(kwargs)
-        try:
-            response = self._request_client().responses.create(**kwargs)
-        except Exception as exc:
-            if self._recover_lost_previous_response(kwargs, exc):
-                kwargs, cursor_state = self._build_responses_kwargs(
-                    prompt,
-                    tools=tools,
-                    max_tokens=max_tokens,
-                    system_prompt=system_prompt,
-                    temperature=temperature,
-                    images=images,
-                    stateless=True,
+        self.last_request_attempts = []
+        retries = self._retry_empty_completions
+        for attempt_idx in range(retries + 1):
+            kwargs, cursor_state = self._build_responses_kwargs(
+                prompt,
+                tools=tools,
+                max_tokens=max_tokens,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                images=images,
+            )
+            try:
+                response = self._execute_responses_create(kwargs)
+            except Exception as exc:
+                if self._recover_lost_previous_response(kwargs, exc):
+                    kwargs, cursor_state = self._build_responses_kwargs(
+                        prompt,
+                        tools=tools,
+                        max_tokens=max_tokens,
+                        system_prompt=system_prompt,
+                        temperature=temperature,
+                        images=images,
+                        stateless=True,
+                    )
+                    response = self._execute_responses_create(kwargs)
+                else:
+                    raise
+            _capture_response(self, response)
+            blocks = _responses_output_to_blocks(response)
+            if (
+                blocks
+                or attempt_idx >= retries
+                or self.last_stop_reason == "refusal"
+                or single_model_request_active()
+            ):
+                self._commit_responses_cursor(
+                    cursor_state, getattr(response, "id", None), blocks=blocks, response=response
                 )
-                self._prepare_and_begin(kwargs)
-                response = self._request_client().responses.create(**kwargs)
-            else:
-                raise
-        _capture_response(self, response)
-        blocks = _responses_output_to_blocks(response)
-        self._commit_responses_cursor(cursor_state, getattr(response, "id", None), blocks=blocks)
-        return blocks
+                return blocks
+            time.sleep(0.5 * (attempt_idx + 1))
+        return []
 
 
 class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
@@ -1261,10 +1669,16 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         store: bool = True,
         transport: Literal["http", "websocket"] = "http",
         request_options: dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
+        retry_empty_completions: int = 0,
     ) -> None:
         if transport not in {"http", "websocket"}:
             raise ValueError(f"Unsupported Responses transport: {transport!r}")
+        if type(retry_empty_completions) is not int or retry_empty_completions < 0:
+            raise ValueError("retry_empty_completions must be a nonnegative integer")
         self.configure_request_options(request_options)
+        self._base_url = base_url
+        self._api_key = api_key
         if client is None:
             from openai import AsyncOpenAI  # noqa: PLC0415
 
@@ -1281,6 +1695,8 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         self._use_previous_response_id = use_previous_response_id
         self._store = store
         self._transport: Literal["http", "websocket"] = transport
+        self._reasoning_effort = reasoning_effort
+        self._retry_empty_completions = retry_empty_completions
         self._ws_lock = threading.RLock()
         self._ws_manager: Any = None
         self._ws_conn: Any = None
@@ -1291,10 +1707,16 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         self._previous_response_id: str | None = None
         self._synced_item_count: int = 0
         self._response_cursors: dict[str, list[dict[str, Any]]] = {}
+        self._reasoning_by_call_id: dict[str, list[dict[str, Any]]] = {}
+        self._reasoning_by_text: dict[str, list[dict[str, Any]]] = {}
+        self._pending_tool_outputs: list[dict[str, Any]] = []
+        self._direct_items: list[dict[str, Any]] = []
         self._cached_resp_prompt: str | None = None
         self._cached_resp_msgs: list[dict[str, Any]] = []
         self._cached_resp_items: list[dict[str, Any]] = []
         self.last_usage: dict[str, int] = {}
+        self.last_request_attempts: list[dict[str, Any]] = []
+        self.request_attempt_callback: Callable[[], None] | None = None
 
     def _get_async_ws_lock(self) -> tuple[int, Any]:
         import asyncio  # noqa: PLC0415
@@ -1409,6 +1831,21 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
             return res
         return None
 
+    async def _execute_responses_create_async(self, kwargs: dict[str, Any]) -> Any:
+        self._prepare_and_begin(kwargs)
+        attempt: dict[str, Any] = {
+            "stateless": "previous_response_id" not in kwargs,
+            "status": "started",
+        }
+        self.last_request_attempts.append(attempt)
+        try:
+            response = await self._request_client().responses.create(**kwargs)
+        except Exception as exc:
+            attempt.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+            raise
+        attempt.update(status="completed", response_id=getattr(response, "id", None))
+        return response
+
     async def generate(  # type: ignore[override]
         self,
         prompt: str,
@@ -1417,8 +1854,10 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         system_prompt: str = "",
         temperature: float | None = None,
         images: Sequence[str] | None = None,
+        stateless: bool = False,
     ) -> str:
-        if self._transport == "websocket":
+        isolated = self._is_isolated_generate(stateless)
+        if self._transport == "websocket" and not isolated:
             parts: list[str] = []
             async for chunk in self.stream(
                 prompt,
@@ -1429,6 +1868,18 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
             ):
                 parts.append(chunk)
             return "".join(parts)
+        self.last_request_attempts = []
+        if isolated:
+            kwargs = self._build_stateless_text_kwargs(
+                prompt,
+                max_tokens=max_tokens,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                images=images,
+            )
+            response = await self._execute_responses_create_async(kwargs)
+            _capture_response(self, response)
+            return _responses_output_text(response)
         kwargs, cursor_state = self._build_responses_kwargs(
             prompt,
             tools=None,
@@ -1437,9 +1888,8 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
             temperature=temperature,
             images=images,
         )
-        self._prepare_and_begin(kwargs)
         try:
-            response = await self._request_client().responses.create(**kwargs)
+            response = await self._execute_responses_create_async(kwargs)
         except Exception as exc:
             if self._recover_lost_previous_response(kwargs, exc):
                 kwargs, cursor_state = self._build_responses_kwargs(
@@ -1451,13 +1901,14 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
                     images=images,
                     stateless=True,
                 )
-                self._prepare_and_begin(kwargs)
-                response = await self._request_client().responses.create(**kwargs)
+                response = await self._execute_responses_create_async(kwargs)
             else:
                 raise
         _capture_response(self, response)
         text = _responses_output_text(response)
-        self._commit_responses_cursor(cursor_state, getattr(response, "id", None), text=text)
+        self._commit_responses_cursor(
+            cursor_state, getattr(response, "id", None), text=text, response=response
+        )
         return text
 
     async def stream(  # type: ignore[override]
@@ -1537,7 +1988,9 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         else:
             self.last_stop_reason = "stop"
         text = "".join(chunks)
-        self._commit_responses_cursor(cursor_state, _event_field(final_response, "id"), text=text)
+        self._commit_responses_cursor(
+            cursor_state, _event_field(final_response, "id"), text=text, response=final_response
+        )
 
     async def stream_with_tools(  # type: ignore[override]
         self,
@@ -1608,7 +2061,7 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
         elif stop_reason is not None:
             self.last_stop_reason = stop_reason
         self._commit_responses_cursor(
-            cursor_state, _event_field(final_response, "id"), blocks=blocks
+            cursor_state, _event_field(final_response, "id"), blocks=blocks, response=final_response
         )
         return blocks
 
@@ -1638,33 +2091,46 @@ class AsyncOpenAIResponsesBackend(OpenAIResponsesBackend):
                 on_tool_call=on_tool_call,
             )
         del cache_breakpoints
-        kwargs, cursor_state = self._build_responses_kwargs(
-            prompt,
-            tools=tools,
-            max_tokens=max_tokens,
-            system_prompt=system_prompt,
-            temperature=temperature,
-            images=images,
-        )
-        self._prepare_and_begin(kwargs)
-        try:
-            response = await self._request_client().responses.create(**kwargs)
-        except Exception as exc:
-            if self._recover_lost_previous_response(kwargs, exc):
-                kwargs, cursor_state = self._build_responses_kwargs(
-                    prompt,
-                    tools=tools,
-                    max_tokens=max_tokens,
-                    system_prompt=system_prompt,
-                    temperature=temperature,
-                    images=images,
-                    stateless=True,
+        import asyncio  # noqa: PLC0415
+
+        self.last_request_attempts = []
+        retries = self._retry_empty_completions
+        for attempt_idx in range(retries + 1):
+            kwargs, cursor_state = self._build_responses_kwargs(
+                prompt,
+                tools=tools,
+                max_tokens=max_tokens,
+                system_prompt=system_prompt,
+                temperature=temperature,
+                images=images,
+            )
+            try:
+                response = await self._execute_responses_create_async(kwargs)
+            except Exception as exc:
+                if self._recover_lost_previous_response(kwargs, exc):
+                    kwargs, cursor_state = self._build_responses_kwargs(
+                        prompt,
+                        tools=tools,
+                        max_tokens=max_tokens,
+                        system_prompt=system_prompt,
+                        temperature=temperature,
+                        images=images,
+                        stateless=True,
+                    )
+                    response = await self._execute_responses_create_async(kwargs)
+                else:
+                    raise
+            _capture_response(self, response)
+            blocks = _responses_output_to_blocks(response)
+            if (
+                blocks
+                or attempt_idx >= retries
+                or self.last_stop_reason == "refusal"
+                or single_model_request_active()
+            ):
+                self._commit_responses_cursor(
+                    cursor_state, getattr(response, "id", None), blocks=blocks, response=response
                 )
-                self._prepare_and_begin(kwargs)
-                response = await self._request_client().responses.create(**kwargs)
-            else:
-                raise
-        _capture_response(self, response)
-        blocks = _responses_output_to_blocks(response)
-        self._commit_responses_cursor(cursor_state, getattr(response, "id", None), blocks=blocks)
-        return blocks
+                return blocks
+            await asyncio.sleep(0.5 * (attempt_idx + 1))
+        return []

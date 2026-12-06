@@ -73,6 +73,9 @@ def _begin_request(backend: Any, request: dict[str, Any]) -> None:
             raise TerminalLLMError(
                 "Request admission must be synchronous", termination_reason="unsupported_context"
             )
+    attempt_cb = getattr(backend, "request_attempt_callback", None)
+    if callable(attempt_cb):
+        attempt_cb()
 
 
 def _capture_response(backend: Any, response: Any) -> None:
@@ -108,12 +111,29 @@ def _capture_response(backend: Any, response: Any) -> None:
             )
         elif status == "completed":
             output_items = getattr(response, "output", None) or []
-            has_fn = any(
-                (item.get("type") if isinstance(item, dict) else getattr(item, "type", None))
-                == "function_call"
-                for item in output_items
-            )
-            reason = "tool_use" if has_fn else "stop"
+            has_refusal = False
+            has_fn = False
+            for item in output_items:
+                itype = item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
+                if itype == "function_call":
+                    has_fn = True
+                elif itype == "message":
+                    parts = (
+                        item.get("content")
+                        if isinstance(item, dict)
+                        else getattr(item, "content", None)
+                    ) or ()
+                    for part in parts:
+                        ptype = (
+                            part.get("type")
+                            if isinstance(part, dict)
+                            else getattr(part, "type", None)
+                        )
+                        if ptype == "refusal":
+                            has_refusal = True
+            reason = "refusal" if has_refusal else ("tool_use" if has_fn else "stop")
+        elif status is not None:
+            reason = "incomplete"
     stop_reason = (
         {
             "length": "max_tokens",

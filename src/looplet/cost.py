@@ -39,8 +39,28 @@ __all__ = [
     "CostHook",
     "ModelPrice",
     "MODEL_PRICES",
+    "compute_usage_cost",
     "extract_usage",
 ]
+
+
+def compute_usage_cost(
+    usage: Mapping[str, int],
+    *,
+    model: str,
+    prices: Mapping[str, "ModelPrice | Any"],
+) -> float:
+    """Compute USD cost for normalized token counts from a price table."""
+    price = prices.get(model)
+    if price is None:
+        return 0.0
+    cost = (usage.get("input", 0) / 1e6) * price.input
+    cost += (usage.get("output", 0) / 1e6) * price.output
+    cache_read_rate = price.cache_read if price.cache_read is not None else price.input
+    cost += (usage.get("cache_read", 0) / 1e6) * cache_read_rate
+    if price.cache_write is not None:
+        cost += (usage.get("cache_write", 0) / 1e6) * price.cache_write
+    return cost
 
 
 @dataclass(frozen=True)
@@ -265,25 +285,19 @@ class CostTracker:
     @property
     def total_cost(self) -> float:
         """USD spend so far, computed from prices[model]. Zero if unknown."""
-        price = self.prices.get(self.model)
-        if price is None:
-            return 0.0
-        # Cached reads are billed at cache_read; the remaining input is at full input rate.
-        # For providers that do NOT separately bill cache reads (cache_read=None),
-        # treat them as regular input.
-        regular_input = self.input_tokens
-        cache_read = self.cache_read_tokens
-        cache_write = self.cache_write_tokens
-
-        cost = (regular_input / 1e6) * price.input
-        cost += (self.output_tokens / 1e6) * price.output
-        if price.cache_read is not None:
-            cost += (cache_read / 1e6) * price.cache_read
-        else:
-            cost += (cache_read / 1e6) * price.input
-        if price.cache_write is not None:
-            cost += (cache_write / 1e6) * price.cache_write
-        return round(cost, 6)
+        return round(
+            compute_usage_cost(
+                {
+                    "input": self.input_tokens,
+                    "output": self.output_tokens,
+                    "cache_read": self.cache_read_tokens,
+                    "cache_write": self.cache_write_tokens,
+                },
+                model=self.model,
+                prices=self.prices,
+            ),
+            6,
+        )
 
     @property
     def cache_hit_ratio(self) -> float:

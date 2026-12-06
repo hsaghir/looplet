@@ -331,12 +331,22 @@ class AgentPreset:
         import copy as _copy
         from dataclasses import replace as _dc_replace
 
+        from looplet.approval import ApprovalHook
+        from looplet.budget import BudgetTelemetry
         from looplet.harness import _AutomaticResultStore
-        from looplet.limits import BudgetWarningHook, PerToolLimitHook, ToolCallBudgetHook
+        from looplet.limits import (
+            BudgetWarningHook,
+            PerToolLimitHook,
+            SettlementHook,
+            ToolCallBudgetHook,
+        )
         from looplet.permissions import PermissionHook
+        from looplet.provenance import ToolOutputProvenanceHook
         from looplet.stagnation import StagnationHook
+        from looplet.steering import SteeringHook
         from looplet.telemetry import Tracer, TracingHook
         from looplet.tools import StopOnUnknownEffectHook
+        from looplet.untrusted_boundary import UntrustedBoundaryHook
 
         with self._lifecycle_lock:
             if self._closed:
@@ -402,6 +412,41 @@ class AgentPreset:
                     return TracingHook(Tracer())
                 if isinstance(h, PermissionHook):
                     return PermissionHook(h.engine)
+                if isinstance(h, UntrustedBoundaryHook):
+                    return UntrustedBoundaryHook(
+                        trusted_tools=h.trusted_tools,
+                        mode=h.mode,
+                        frame_errors=h.frame_errors,
+                        nonce=h._explicit_nonce,
+                        rotate_per_run=h.rotate_per_run,
+                    )
+                if isinstance(h, SettlementHook):
+                    return SettlementHook(
+                        reserve_steps=h.reserve_steps,
+                        reserve_calls=h.reserve_calls,
+                        reserve_tokens=h.reserve_tokens,
+                        reserve_seconds=h.reserve_seconds,
+                        allowed_tools=h.allowed_tools,
+                        blocked_tools=h.blocked_tools,
+                        message=h.message,
+                    )
+                if isinstance(h, ToolOutputProvenanceHook):
+                    return ToolOutputProvenanceHook(
+                        excluded_tools=sorted(h.excluded_tools),
+                        min_line_chars=h.min_line_chars,
+                        max_lines=h.max_lines,
+                    )
+                if isinstance(h, SteeringHook):
+                    return SteeringHook(
+                        queue=h.queue,
+                        intercept_dispatch=h.intercept_dispatch,
+                        mode=h.mode,
+                        prefix=h.prefix,
+                    )
+                if isinstance(h, ApprovalHook):
+                    return ApprovalHook()
+                if isinstance(h, BudgetTelemetry):
+                    return BudgetTelemetry(h.budget)
                 return h
 
             source_hooks = list(hooks) if hooks is not None else self.hooks

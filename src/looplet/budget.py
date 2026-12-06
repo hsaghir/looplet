@@ -452,24 +452,6 @@ def _default_prices() -> Mapping[str, Any]:
     return MODEL_PRICES
 
 
-def _compute_usage_cost(
-    usage: Mapping[str, int],
-    *,
-    model: str,
-    prices: Mapping[str, Any],
-) -> float:
-    price = prices.get(model)
-    if price is None:
-        return 0.0
-    cost = (usage.get("input", 0) / 1e6) * price.input
-    cost += (usage.get("output", 0) / 1e6) * price.output
-    cache_read_rate = price.cache_read if price.cache_read is not None else price.input
-    cost += (usage.get("cache_read", 0) / 1e6) * cache_read_rate
-    if price.cache_write is not None:
-        cost += (usage.get("cache_write", 0) / 1e6) * price.cache_write
-    return cost
-
-
 @dataclass
 class ResourceBudget:
     """Thread-safe multi-dimensional quota shared across loop, subagents, and MGP.
@@ -599,7 +581,7 @@ class ResourceBudget:
         usage: Any = None,
         model: str | None = None,
     ) -> None:
-        from looplet.cost import extract_usage
+        from looplet.cost import compute_usage_cost, extract_usage
 
         parsed = (
             extract_usage(response)
@@ -623,7 +605,7 @@ class ResourceBudget:
         effective_model = (
             str(resp_model) if isinstance(resp_model, str) and resp_model else (model or self.model)
         )
-        delta_cost = _compute_usage_cost(parsed, model=effective_model, prices=self.prices)
+        delta_cost = compute_usage_cost(parsed, model=effective_model, prices=self.prices)
         with self._lock:
             self.input_tokens += parsed["input"]
             self.output_tokens += parsed["output"]
@@ -635,10 +617,9 @@ class ResourceBudget:
     def admit(
         self, *, deadline: float | None = None, cancel_token: Any | None = None
     ) -> Iterator[None]:
-        from looplet.backend_contract import single_model_request
+        from looplet.subagent import _admit_budget_call
 
-        self.charge(deadline=deadline, cancel_token=cancel_token)
-        with single_model_request():
+        with _admit_budget_call(self, deadline=deadline, cancel_token=cancel_token):
             yield
 
     def wrap(
@@ -648,33 +629,15 @@ class ResourceBudget:
         deadline: float | None = None,
         cancel_token: Any | None = None,
     ) -> Any:
-        from looplet.loop import _ScopedLLMProxy, _SyncToAsyncLLM
-        from looplet.subagent import _BudgetedBackend
+        from looplet.subagent import _wrap_budgeted_backend
 
-        if isinstance(backend, _SyncToAsyncLLM):
-            return _SyncToAsyncLLM(
-                self.wrap(backend._backend, deadline=deadline, cancel_token=cancel_token)
-            )
-        if isinstance(backend, _ScopedLLMProxy):
-            wrapped = self.wrap(backend._backend, deadline=deadline, cancel_token=cancel_token)
-            return _ScopedLLMProxy(
-                wrapped,
-                wrapped if callable(getattr(wrapped, "_scope_calls", None)) else backend._recording,
-                backend._scope,
-                step_num=backend._step_num,
-                _scope_id=backend._scope_id,
-            )
-        if isinstance(backend, _BudgetedBackend) and backend.budget is self:
-            if backend.deadline is not None:
-                deadline = (
-                    min(backend.deadline, deadline) if deadline is not None else backend.deadline
-                )
-            if backend.cancel_token is not None and cancel_token is not None:
-                if backend.cancel_token is not cancel_token:
-                    raise ValueError("resource budget cannot replace a cancellation token")
-            cancel_token = cancel_token or backend.cancel_token
-            backend = backend.backend
-        return _BudgetedBackend(backend, self, deadline, cancel_token)
+        return _wrap_budgeted_backend(
+            self,
+            backend,
+            deadline=deadline,
+            cancel_token=cancel_token,
+            owner_label="resource budget",
+        )
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:

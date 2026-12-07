@@ -626,6 +626,47 @@ def _intercept_tool_calls_gen(
     return result
 
 
+def _apply_signal_metadata(
+    decision: Any,
+    state: Any,
+    hooks: list[Any],
+    *,
+    loop_ctx: Any = None,
+) -> None:
+    """Propagate cooperative Suspend / WindDown hook metadata to state and SettlementHook."""
+    if decision is None:
+        return
+    meta = getattr(decision, "metadata", None)
+    if not isinstance(meta, dict):
+        return
+    state_meta = getattr(state, "metadata", None)
+    if meta.get("wind_down"):
+        if isinstance(state_meta, dict):
+            state_meta["wind_down_requested"] = True
+            if meta.get("wind_down_reason"):
+                state_meta["wind_down_reason"] = str(meta["wind_down_reason"])
+        if loop_ctx is not None:
+            try:
+                setattr(loop_ctx, "_settling", True)
+            except Exception:  # noqa: BLE001
+                pass
+        for h in hooks:
+            mark = getattr(h, "_mark_settling", None)
+            if callable(mark):
+                try:
+                    mark()
+                except Exception:  # noqa: BLE001
+                    pass
+    if getattr(decision, "stop", None) == "suspended" or "suspend_wait_token" in meta:
+        if isinstance(state_meta, dict):
+            if meta.get("suspend_wait_token") is not None:
+                state_meta["suspend_wait_token"] = str(meta["suspend_wait_token"])
+            if meta.get("suspend_reason") is not None:
+                state_meta["suspend_reason"] = str(meta["suspend_reason"])
+            if isinstance(meta.get("suspend_resume_hint"), dict):
+                state_meta["suspend_resume_hint"] = dict(meta["suspend_resume_hint"])
+
+
 def _run_post_dispatch_hooks_gen(
     tool_call: Any,
     tool_result: Any,
@@ -640,8 +681,21 @@ def _run_post_dispatch_hooks_gen(
     from looplet.events import LifecycleEvent as _LE
     from looplet.hook_decision import normalize_hook_return
     from looplet.loop import _PostDispatchOutcome
+    from looplet.types import DeferredToolResult
 
     outcome = _PostDispatchOutcome(tool_result=tool_result)
+    if isinstance(getattr(tool_result, "data", None), DeferredToolResult):
+        deferred = tool_result.data
+        tool_result.data = deferred.to_dict()
+        tool_result.metadata["deferred"] = True
+        tool_result.metadata["wait_token"] = deferred.wait_token
+        state_meta = getattr(state, "metadata", None)
+        if isinstance(state_meta, dict):
+            state_meta["suspend_wait_token"] = deferred.wait_token
+            state_meta["suspend_reason"] = deferred.reason
+            state_meta["suspend_resume_hint"] = dict(deferred.resume_hint)
+        outcome.stop_reason = "suspended"
+
     for hook in hooks:
         if hasattr(hook, "post_dispatch"):
             raw = yield _CallHook(
@@ -677,6 +731,7 @@ def _run_post_dispatch_hooks_gen(
         else:
             continue
         for decision in decisions:
+            _apply_signal_metadata(decision, state, hooks)
             if decision.updated_result is not None:
                 outcome.tool_result = decision.updated_result
                 tool_result = outcome.tool_result
@@ -725,6 +780,7 @@ def _post_step_stop_reason_gen(
                     session_log=session_log,
                     context=context,
                 )
+                _apply_signal_metadata(decision, state, hooks)
                 if decision.is_stop():
                     return decision.stop or "hook_stop"
     return None
@@ -2515,6 +2571,10 @@ def run_turn_machine(
                         session_log=session_log,
                         context=context,
                     )
+                    _apply_signal_metadata(pp_decision, state, hooks, loop_ctx=loop_ctx)
+                    if pp_decision.stop is not None:
+                        stop_reason = pp_decision.stop
+                        hook_requested_stop = True
                 pp_text = (
                     pp_decision.additional_context
                     if pp_decision is not None
@@ -2528,6 +2588,10 @@ def run_turn_machine(
                             break
                         briefing_used += text_tokens
                     briefing_parts.append(str(pp_text))
+
+        if hook_requested_stop:
+            done = True
+            break
 
         if post_dispatch_parts:
             briefing_parts.append("\n".join(post_dispatch_parts))
@@ -2609,6 +2673,7 @@ def run_turn_machine(
             context_budget=loop_ctx.context_budget.to_dict(),
         )
         for d in pre_llm_decisions:
+            _apply_signal_metadata(d, state, hooks, loop_ctx=loop_ctx)
             if d.additional_context:
                 post_dispatch_parts.append(d.additional_context)
             if d.stop is not None:

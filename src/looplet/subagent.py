@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import inspect
 import json
@@ -27,7 +28,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import wraps
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Protocol, runtime_checkable
 
 from looplet.backend_contract import (
     BackendRequestPolicy,
@@ -50,6 +51,11 @@ __all__ = [
     "run_sub_loops_async",
     "clone_tools_excluding",
     "ChildRunPolicy",
+    "ChildRunSpec",
+    "SubagentSpawner",
+    "set_subagent_spawner",
+    "current_subagent_spawner",
+    "use_subagent_spawner",
     "ResourceBudget",
     "SharedModelBudget",
     "ChildRunLimitExceeded",
@@ -224,6 +230,121 @@ def _wrap_budgeted_backend(
         cancel_token = cancel_token or backend.cancel_token
         backend = backend.backend
     return _BudgetedBackend(backend, budget, deadline, cancel_token)
+
+
+@dataclass(frozen=True)
+class ChildRunSpec:
+    """Portable child-run specification passed to a host-supplied :class:`SubagentSpawner`."""
+
+    subagent_id: str
+    task: dict[str, Any] | None
+    max_steps: int
+    system_prompt: str = ""
+    parent_run_id: str | None = None
+    allowed_tools: frozenset[str] | None = None
+    max_model_calls: int | None = None
+    deadline: float | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@runtime_checkable
+class SubagentSpawner(Protocol):
+    """Host-pluggable backend that executes child loops out-of-process or via a fleet control plane.
+
+    When registered via :func:`use_subagent_spawner` (or passed explicitly as ``spawner=``),
+    :func:`run_sub_loop` and :func:`run_sub_loop_async` delegate to this spawner instead of
+    executing an in-process loop. Hosts can optionally also provide ``spawn_async(spec)``.
+    """
+
+    def spawn(self, spec: ChildRunSpec) -> dict[str, Any]: ...
+
+
+_CURRENT_SUBAGENT_SPAWNER: contextvars.ContextVar[SubagentSpawner | None] = contextvars.ContextVar(
+    "looplet_subagent_spawner", default=None
+)
+
+
+def current_subagent_spawner() -> SubagentSpawner | None:
+    """Return the active host-supplied :class:`SubagentSpawner`, if any."""
+    return _CURRENT_SUBAGENT_SPAWNER.get()
+
+
+def set_subagent_spawner(
+    spawner: SubagentSpawner | None,
+) -> contextvars.Token[SubagentSpawner | None]:
+    """Bind a host :class:`SubagentSpawner` in the current execution context."""
+    return _CURRENT_SUBAGENT_SPAWNER.set(spawner)
+
+
+@contextmanager
+def use_subagent_spawner(spawner: SubagentSpawner | None) -> Iterator[None]:
+    """Context manager that binds a host :class:`SubagentSpawner` for nested ``run_sub_loop`` calls."""
+    token = _CURRENT_SUBAGENT_SPAWNER.set(spawner)
+    try:
+        yield
+    finally:
+        _CURRENT_SUBAGENT_SPAWNER.reset(token)
+
+
+def _build_child_run_spec(
+    *,
+    task: dict[str, Any] | None,
+    max_steps: int,
+    system_prompt: str,
+    subagent_id: str | None,
+    config: Any | None,
+    policy: ChildRunPolicy | None,
+    parent_hooks: list[Any] | None,
+) -> tuple[ChildRunSpec, ChildRunPolicy | None]:
+    import uuid
+
+    resolved_policy = _inherit_child_policy(policy, parent_hooks or [])
+    effective_steps = max_steps
+    parent_id: str | None = None
+    allowed_tools: frozenset[str] | None = None
+    max_model_calls: int | None = None
+    deadline: float | None = None
+    if config is not None:
+        effective_steps = min(effective_steps, int(getattr(config, "max_steps", effective_steps)))
+        env = getattr(config, "run_envelope", None)
+        if env is not None:
+            parent_id = env.run_id
+    if resolved_policy is not None:
+        if resolved_policy.max_steps is not None:
+            effective_steps = min(effective_steps, resolved_policy.max_steps)
+        parent_id = resolved_policy.parent_id or parent_id
+        allowed_tools = resolved_policy.allowed_tools
+        deadline = resolved_policy.deadline
+        if resolved_policy.model_budget is not None:
+            resolved_policy.model_budget._check_constraints(
+                deadline=resolved_policy.deadline,
+                cancel_token=resolved_policy.cancel_token,
+            )
+            rem = getattr(resolved_policy.model_budget, "remaining", None)
+            if type(rem) is int:
+                max_model_calls = rem
+        else:
+            if (
+                resolved_policy.cancel_token is not None
+                and resolved_policy.cancel_token.is_cancelled
+            ):
+                raise ChildRunLimitExceeded("child run cancelled", termination_reason="cancelled")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ChildRunLimitExceeded(
+                    "child run deadline exceeded", termination_reason="deadline_exceeded"
+                )
+    cid = subagent_id or f"sub_{uuid.uuid4().hex[:12]}"
+    spec = ChildRunSpec(
+        subagent_id=cid,
+        task=dict(task) if isinstance(task, dict) else task,
+        max_steps=effective_steps,
+        system_prompt=system_prompt,
+        parent_run_id=parent_id,
+        allowed_tools=allowed_tools,
+        max_model_calls=max_model_calls,
+        deadline=deadline,
+    )
+    return spec, resolved_policy
 
 
 @dataclass(frozen=True)
@@ -1041,10 +1162,52 @@ def run_sub_loop(
     subagent_id: str | None = None,
     config: Any | None = None,
     policy: ChildRunPolicy | None = None,
+    spawner: SubagentSpawner | None = None,
 ) -> dict[str, Any]:
     """Run a synchronous child loop with separate state and tools."""
     from looplet.events import LifecycleEvent
     from looplet.loop import composable_loop, emit_event
+
+    active_spawner = spawner if spawner is not None else current_subagent_spawner()
+    if active_spawner is not None:
+        spec, resolved_policy = _build_child_run_spec(
+            task=task,
+            max_steps=max_steps,
+            system_prompt=system_prompt,
+            subagent_id=subagent_id,
+            config=config,
+            policy=policy,
+            parent_hooks=parent_hooks,
+        )
+        observers = list(parent_hooks or []) + (hooks or [])
+        emit_event(
+            observers,
+            LifecycleEvent.SUBAGENT_START,
+            state=state,
+            context=context,
+            subagent_id=spec.subagent_id,
+            extra={"parent_id": spec.parent_run_id, "delegated": True},
+        )
+        result: dict[str, Any] | None = None
+        try:
+            result = dict(active_spawner.spawn(spec))
+            result.setdefault("subagent_id", spec.subagent_id)
+            if spec.parent_run_id is not None:
+                result.setdefault("parent_id", spec.parent_run_id)
+            result.setdefault("delegated", True)
+            return result
+        finally:
+            emit_event(
+                observers,
+                LifecycleEvent.SUBAGENT_STOP,
+                state=state,
+                context=context,
+                subagent_id=spec.subagent_id,
+                termination_reason=(
+                    str(result.get("stop_reason", "done")) if result is not None else "error"
+                ),
+                extra={"parent_id": spec.parent_run_id, "delegated": True},
+            )
 
     run = _prepare_sub_loop(
         llm,
@@ -1114,11 +1277,59 @@ async def run_sub_loop_async(
     subagent_id: str | None = None,
     config: Any | None = None,
     policy: ChildRunPolicy | None = None,
+    spawner: SubagentSpawner | None = None,
 ) -> dict[str, Any]:
     """Run an async child loop and await its tools and hooks."""
     from looplet.async_loop import async_composable_loop
     from looplet.events import LifecycleEvent
     from looplet.loop import emit_event_async
+
+    active_spawner = spawner if spawner is not None else current_subagent_spawner()
+    if active_spawner is not None:
+        spec, _resolved_policy = _build_child_run_spec(
+            task=task,
+            max_steps=max_steps,
+            system_prompt=system_prompt,
+            subagent_id=subagent_id,
+            config=config,
+            policy=policy,
+            parent_hooks=parent_hooks,
+        )
+        observers = list(parent_hooks or []) + (hooks or [])
+        await emit_event_async(
+            observers,
+            LifecycleEvent.SUBAGENT_START,
+            state=state,
+            context=context,
+            subagent_id=spec.subagent_id,
+            extra={"parent_id": spec.parent_run_id, "delegated": True},
+        )
+        result: dict[str, Any] | None = None
+        try:
+            spawn_async: Any = getattr(active_spawner, "spawn_async", None)
+            if callable(spawn_async):
+                raw_coro: Any = spawn_async(spec)
+                raw = await raw_coro
+            else:
+                raw = await asyncio.to_thread(active_spawner.spawn, spec)
+            result = dict(raw)
+            result.setdefault("subagent_id", spec.subagent_id)
+            if spec.parent_run_id is not None:
+                result.setdefault("parent_id", spec.parent_run_id)
+            result.setdefault("delegated", True)
+            return result
+        finally:
+            await emit_event_async(
+                observers,
+                LifecycleEvent.SUBAGENT_STOP,
+                state=state,
+                context=context,
+                subagent_id=spec.subagent_id,
+                termination_reason=(
+                    str(result.get("stop_reason", "done")) if result is not None else "error"
+                ),
+                extra={"parent_id": spec.parent_run_id, "delegated": True},
+            )
 
     run = _prepare_sub_loop(
         llm,

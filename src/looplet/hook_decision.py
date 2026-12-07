@@ -40,6 +40,8 @@ __all__ = [
     "Deny",
     "Block",
     "Stop",
+    "Suspend",
+    "WindDown",
     "Continue",
     "InjectContext",
     "RewriteThread",
@@ -56,7 +58,7 @@ _PRE_TOOL_FIELDS = frozenset(
 _POST_TOOL_FIELDS = frozenset({"updated_result", "additional_context", "stop"})
 _MODEL_FIELDS = frozenset({"additional_context", "stop"})
 _HOOK_SLOT_EFFECTS = {
-    "pre_prompt": frozenset({"additional_context"}),
+    "pre_prompt": frozenset({"additional_context", "stop"}),
     "pre_dispatch": _PRE_TOOL_FIELDS,
     "check_permission": frozenset({"permission", "block"}),
     "post_dispatch": _POST_TOOL_FIELDS,
@@ -262,6 +264,17 @@ class HookDecision:
             return Block(raw.get("reason") or raw.get("block") or "blocked")
         if kind == "Stop":
             return Stop(raw.get("reason") or raw.get("stop") or "hook_requested_stop")
+        if kind == "Suspend":
+            return Suspend(
+                raw.get("reason") or "suspended",
+                wait_token=raw.get("wait_token"),
+                resume_hint=raw.get("resume_hint"),
+            )
+        if kind == "WindDown":
+            return WindDown(
+                raw.get("reason") or "wind_down",
+                message=raw.get("message") or raw.get("additional_context"),
+            )
         if kind == "InjectContext":
             return InjectContext(raw.get("text") or raw.get("additional_context") or "")
         if kind == "UpdateArgs":
@@ -282,7 +295,7 @@ class HookDecision:
 def _toolresult_to_wire(result: "ToolResult | None") -> dict[str, Any] | None:
     if result is None:
         return None
-    return {
+    wire: dict[str, Any] = {
         "tool": result.tool,
         "args_summary": result.args_summary,
         "data": result.data,
@@ -293,6 +306,9 @@ def _toolresult_to_wire(result: "ToolResult | None") -> dict[str, Any] | None:
         "warnings": list(result.warnings),
         "metadata": dict(result.metadata),
     }
+    if result.trust_level is not None:
+        wire["trust_level"] = result.trust_level
+    return wire
 
 
 def _toolresult_from_wire(raw: Any) -> "ToolResult | None":
@@ -312,6 +328,7 @@ def _toolresult_from_wire(raw: Any) -> "ToolResult | None":
         call_id=raw.get("call_id"),
         warnings=list(raw.get("warnings") or []),
         metadata=dict(raw.get("metadata") or {}),
+        trust_level=raw.get("trust_level"),
     )
 
 
@@ -366,6 +383,33 @@ def Block(reason: str) -> HookDecision:
 def Stop(reason: str) -> HookDecision:
     """Terminate the loop cleanly after the current step."""
     return HookDecision(stop=reason)
+
+
+def Suspend(
+    reason: str = "suspended",
+    *,
+    wait_token: str | None = None,
+    resume_hint: dict[str, Any] | None = None,
+) -> HookDecision:
+    """Cooperatively suspend the loop so the host can checkpoint and release compute."""
+    meta: dict[str, Any] = {"suspend_reason": reason}
+    if wait_token is not None:
+        meta["suspend_wait_token"] = wait_token
+    if resume_hint:
+        meta["suspend_resume_hint"] = dict(resume_hint)
+    return HookDecision(stop="suspended", metadata=meta)
+
+
+def WindDown(reason: str = "wind_down", *, message: str | None = None) -> HookDecision:
+    """Signal graceful wrap-up (like SIGTERM): activate SettlementHook and nudge the agent to finish."""
+    text = message or (
+        f"[WIND_DOWN] {reason}. Stop starting new work, summarize your progress, "
+        "and invoke the terminal tool cleanly."
+    )
+    return HookDecision(
+        additional_context=text,
+        metadata={"wind_down": True, "wind_down_reason": reason},
+    )
 
 
 def Continue(additional_context: str | None = None) -> HookDecision:

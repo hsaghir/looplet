@@ -114,6 +114,11 @@ class RunResult:
         """Whether the loop observed cooperative cancellation or a deadline."""
         return self.status is RunStatus.CANCELLED
 
+    @property
+    def suspended(self) -> bool:
+        """Whether the loop cooperatively suspended awaiting external resumption."""
+        return self.termination_reason == "suspended"
+
     @classmethod
     def from_state(
         cls,
@@ -1099,6 +1104,29 @@ class ToolCall:
         }
 
 
+@dataclass(frozen=True)
+class DeferredToolResult:
+    """Returned by a tool to cooperatively suspend the loop until an external event arrives.
+
+    The loop normalizes this into a JSON-safe tool result, records ``suspend_wait_token``
+    and ``suspend_resume_hint`` on ``state.metadata``, checkpoints, and exits cleanly with
+    ``termination_reason="suspended"`` so a host scheduler can release compute and resume
+    the run later.
+    """
+
+    wait_token: str
+    reason: str = "deferred_tool"
+    resume_hint: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "deferred": True,
+            "wait_token": self.wait_token,
+            "reason": self.reason,
+            "resume_hint": dict(self.resume_hint),
+        }
+
+
 @dataclass
 class ToolResult:
     """Result of executing a tool call.
@@ -1157,6 +1185,10 @@ class ToolResult:
     matching ``StepRecord.metadata['tool_result']`` so the annotation
     survives in saved trajectories."""
 
+    trust_level: str | None = None
+    """Optional provenance/taint tag for prompt-injection and data-flow policies
+    (e.g. ``'trusted'``, ``'untrusted_web'``, ``'untrusted_user'``)."""
+
     @property
     def error_message(self) -> str | None:
         """Human-readable message - same as ``error``."""
@@ -1209,6 +1241,8 @@ class ToolResult:
             d["warnings"] = list(self.warnings)
         if self.metadata:
             d["metadata"] = dict(self.metadata)
+        if self.trust_level is not None:
+            d["trust_level"] = self.trust_level
         return d
 
     def to_full_dict(self) -> dict[str, Any]:

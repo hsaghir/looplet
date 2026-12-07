@@ -2716,6 +2716,10 @@ class ToolOutputProvenanceHook:
             self._inputs.clear()
             self._outputs.clear()
 
+    def bind(self, loop_ctx: Any) -> None:
+        if loop_ctx is not None:
+            setattr(loop_ctx, "_provenance_hook", self)
+
     def pre_loop(self, state: Any, session_log: Any, context: Any) -> None:
         del state, session_log, context
         self.reset()

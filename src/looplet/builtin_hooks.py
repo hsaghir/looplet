@@ -209,6 +209,20 @@ def _build_output_provenance(*, resources: dict[str, Any], **kwargs: Any) -> Any
     return ToolOutputProvenanceHook(**kwargs)
 
 
+def _build_terminal_gate(*, resources: dict[str, Any], **kwargs: Any) -> Any:  # noqa: ARG001
+    from looplet.terminal_gate import TerminalGateHook  # noqa: PLC0415
+
+    return TerminalGateHook(**kwargs)
+
+
+def _build_output_spillover(*, resources: dict[str, Any], **kwargs: Any) -> Any:
+    from looplet.result_store import ToolOutputSpilloverHook  # noqa: PLC0415
+
+    if "store" not in kwargs and resources.get("tool_result_store") is not None:
+        kwargs["store"] = resources["tool_result_store"]
+    return ToolOutputSpilloverHook(**kwargs)
+
+
 AVAILABLE: dict[str, Callable[..., Any]] = {
     "skill_activation": _build_skill_activation,
     "stagnation": _build_stagnation,
@@ -221,6 +235,8 @@ AVAILABLE: dict[str, Callable[..., Any]] = {
     "settlement": _build_settlement,
     "steering": _build_steering,
     "output_provenance": _build_output_provenance,
+    "terminal_gate": _build_terminal_gate,
+    "output_spillover": _build_output_spillover,
 }
 
 

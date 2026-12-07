@@ -932,6 +932,7 @@ def tools_from(
     include_think: bool = False,
     include_done: bool = False,
     include_result_tools: bool = False,
+    include_artifact_tools: bool = False,
     done_name: str = "done",
     done_parameters: dict[str, Any] | None = None,
     validate: bool = False,
@@ -946,6 +947,8 @@ def tools_from(
     tools after user tools; ``done_parameters`` customizes the completion
     payload while preserving the decorator-first construction path.
     ``include_result_tools`` grants read-only access to retained evidence.
+    ``include_artifact_tools`` adds ``read_artifact_slice`` and
+    ``search_artifact`` for spilled artifact retrieval.
     It adds bounded listing, paged reads, and literal search as native tools.
     Set ``validate=True`` to check top-level types, nullability, and enums
     before effects. Nested schemas and other constraints remain tool-owned.
@@ -970,6 +973,11 @@ def tools_from(
         from looplet.builtin_tools.tool_results import SPECS  # noqa: PLC0415
 
         for spec in SPECS:
+            register(spec)
+    if include_artifact_tools:
+        from looplet.builtin_tools.tool_results import ARTIFACT_SPECS  # noqa: PLC0415
+
+        for spec in ARTIFACT_SPECS:
             register(spec)
     return registry
 

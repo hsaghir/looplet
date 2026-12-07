@@ -342,9 +342,11 @@ class AgentPreset:
         )
         from looplet.permissions import PermissionHook
         from looplet.provenance import ToolOutputProvenanceHook
+        from looplet.result_store import ToolOutputSpilloverHook
         from looplet.stagnation import StagnationHook
         from looplet.steering import SteeringHook
         from looplet.telemetry import Tracer, TracingHook
+        from looplet.terminal_gate import TerminalGateHook
         from looplet.tools import StopOnUnknownEffectHook
         from looplet.untrusted_boundary import UntrustedBoundaryHook
 
@@ -436,6 +438,30 @@ class AgentPreset:
                         min_line_chars=h.min_line_chars,
                         max_lines=h.max_lines,
                     )
+                if isinstance(h, TerminalGateHook):
+                    return TerminalGateHook(
+                        checks=h.checks,
+                        required_tools=h.required_tools,
+                        required_artifacts=h.required_artifacts,
+                        workspace_root=h.workspace_root,
+                        provenance_hook=h.provenance_hook,
+                        verify_quotes=h.verify_quotes,
+                        quote_args=h.quote_args,
+                        done_tools=h._explicit_done_tools,
+                        allow_on_settlement=h.allow_on_settlement,
+                        allow_on_last_step=h.allow_on_last_step,
+                        settlement_hook=h.settlement_hook,
+                        max_denials=h.max_denials,
+                    )
+                if isinstance(h, ToolOutputSpilloverHook):
+                    return ToolOutputSpilloverHook(
+                        max_inline_chars=h.max_inline_chars,
+                        preview_chars=h.preview_chars,
+                        store=h._explicit_store,
+                        persist_dir=h.persist_dir,
+                        max_bytes=h.max_bytes,
+                        excluded_tools=h.excluded_tools,
+                    )
                 if isinstance(h, SteeringHook):
                     return SteeringHook(
                         queue=h.queue,
@@ -450,7 +476,24 @@ class AgentPreset:
                 return h
 
             source_hooks = list(hooks) if hooks is not None else self.hooks
-            forked_hooks = [_clone_hook(h) for h in source_hooks]
+            cloned_by_id: dict[int, Any] = {}
+            forked_hooks: list[Any] = []
+            for orig in source_hooks:
+                cloned = _clone_hook(orig)
+                cloned_by_id[id(orig)] = cloned
+                forked_hooks.append(cloned)
+            for cloned in forked_hooks:
+                if isinstance(cloned, TerminalGateHook):
+                    if (
+                        cloned.provenance_hook is not None
+                        and id(cloned.provenance_hook) in cloned_by_id
+                    ):
+                        cloned.provenance_hook = cloned_by_id[id(cloned.provenance_hook)]
+                    if (
+                        cloned.settlement_hook is not None
+                        and id(cloned.settlement_hook) in cloned_by_id
+                    ):
+                        cloned.settlement_hook = cloned_by_id[id(cloned.settlement_hook)]
             parent_hook_ids = {id(h) for h in self.hooks}
 
             child = AgentPreset(
@@ -566,6 +609,8 @@ class AgentPreset:
             ("list_tool_results", "list_results"),
             ("read_tool_result", "read_result"),
             ("search_tool_result", "search_result"),
+            ("read_artifact_slice", "read_result"),
+            ("search_artifact", "search_result"),
         ):
             if tool_name in names and not callable(getattr(store, method, None)):
                 errors.append(f"tool_result_store must provide callable {method} for {tool_name}")

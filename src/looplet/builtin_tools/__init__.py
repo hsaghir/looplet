@@ -27,6 +27,8 @@ Currently shipped built-ins:
 * ``list_tool_results`` - discover retained result references.
 * ``read_tool_result`` - read a bounded page or JSON field from retained evidence.
 * ``search_tool_result`` - find literal text with bounded excerpts and offsets.
+* ``read_artifact_slice`` - read a bounded slice or line range from a spilled artifact.
+* ``search_artifact`` - search literal text inside a spilled artifact.
 
 Adding a new built-in: write a small module exposing a ``SPEC``
 :class:`looplet.tools.ToolSpec`, then list its ``name`` in
@@ -43,6 +45,7 @@ from looplet.builtin_tools.skills import (
     SEARCH_SPEC as _SEARCH_SKILLS_SPEC,
 )
 from looplet.builtin_tools.subagent import SPEC as _SUBAGENT_SPEC
+from looplet.builtin_tools.tool_results import ARTIFACT_SPECS as _ARTIFACT_SPECS
 from looplet.builtin_tools.tool_results import RECALL_SPEC as _RECALL_SPEC
 from looplet.builtin_tools.tool_results import SPECS as _RESULT_SPECS
 from looplet.builtin_tools.tool_search import SPEC as _TOOL_SEARCH_SPEC
@@ -56,6 +59,7 @@ _RAW_SPECS: tuple[ToolSpec, ...] = (
     _RECALL_SPEC,
     _TOOL_SEARCH_SPEC,
     *_RESULT_SPECS,
+    *_ARTIFACT_SPECS,
 )
 
 AVAILABLE: dict[str, ToolSpec] = {spec.name: spec for spec in _RAW_SPECS}

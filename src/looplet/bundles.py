@@ -403,13 +403,16 @@ def run_skill_bundle(
         hooks = list(extra_hooks)
         run_llm: Any = llm
         if provenance:
-            from looplet.provenance import ProvenanceSink  # noqa: PLC0415
+            from looplet.harness import is_persistence_disabled  # noqa: PLC0415
 
-            sink = ProvenanceSink(
-                dir=trace_dir or runtime.output_dir or _default_trace_dir(loaded, runtime)
-            )
-            run_llm = sink.wrap_llm(llm)
-            hooks.append(sink.trajectory_hook())
+            if not (is_persistence_disabled() and trace_dir is None and runtime.output_dir is None):
+                from looplet.provenance import ProvenanceSink  # noqa: PLC0415
+
+                sink = ProvenanceSink(
+                    dir=trace_dir or runtime.output_dir or _default_trace_dir(loaded, runtime)
+                )
+                run_llm = sink.wrap_llm(llm)
+                hooks.append(sink.trajectory_hook())
         with loaded.import_context():
             loop = preset.run(
                 run_llm,

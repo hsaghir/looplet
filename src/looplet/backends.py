@@ -169,7 +169,9 @@ def make_backend(
             configure(request_options)
         return backend
 
-    has_anthropic = bool(os.environ.get("ANTHROPIC_API_KEY"))
+    has_anthropic = bool(
+        os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_BASE_URL")
+    )
     has_openai = bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_BASE_URL"))
     has_gemini = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
     if (

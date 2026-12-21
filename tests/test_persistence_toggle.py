@@ -126,3 +126,32 @@ def test_model_gateway_reuses_external_live_socket(monkeypatch, tmp_path: Path) 
         stop.set()
         t.join(timeout=1.0)
         srv.close()
+
+
+def test_save_eval_run_respects_persistence_toggle(monkeypatch, tmp_path: Path) -> None:
+    from looplet._eval.io import save_eval_run
+    from looplet.evals import EvalContext
+
+    ctx = EvalContext(
+        steps=[],
+        task={"prompt": "sum orders"},
+        final_output={"answer": "35"},
+    )
+
+    # Default: writes normally
+    monkeypatch.delenv("LOOPLET_DISABLE_PERSISTENCE", raising=False)
+    default_dir = tmp_path / "eval_default"
+    save_eval_run(default_dir, context=ctx)
+    assert (default_dir / "trajectory.json").is_file()
+
+    # Disabled via env: no disk writes
+    monkeypatch.setenv("LOOPLET_DISABLE_PERSISTENCE", "1")
+    disabled_dir = tmp_path / "eval_disabled"
+    ret = save_eval_run(disabled_dir, context=ctx)
+    assert ret == disabled_dir
+    assert not disabled_dir.exists()
+
+    # Explicit enabled=True overrides env
+    explicit_dir = tmp_path / "eval_explicit"
+    save_eval_run(explicit_dir, context=ctx, enabled=True)
+    assert (explicit_dir / "trajectory.json").is_file()

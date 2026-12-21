@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field, replace
 from functools import wraps
 from pathlib import Path
@@ -19,7 +20,16 @@ from looplet.stagnation import StagnationHook
 if TYPE_CHECKING:
     from looplet.loop import LoopConfig
 
-__all__ = ["ResolvedHarness", "resolve_harness"]
+__all__ = ["ResolvedHarness", "is_persistence_disabled", "resolve_harness"]
+
+
+def is_persistence_disabled() -> bool:
+    """Return True when ``LOOPLET_DISABLE_PERSISTENCE`` opts out of local disk writes."""
+    return os.environ.get("LOOPLET_DISABLE_PERSISTENCE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
 
 _active_registries: dict[int, object] = {}
 _registry_lock = Lock()
@@ -100,6 +110,9 @@ def resolve_harness(
     if effective.harness_profile not in {"execution-v1", "standard-v1", "minimal"}:
         raise ValueError("harness_profile must be 'execution-v1', 'standard-v1', or 'minimal'")
     disabled = set(effective.disabled_defaults)
+    if is_persistence_disabled() and "persistence" not in disabled:
+        effective.disabled_defaults = [*effective.disabled_defaults, "persistence"]
+        disabled.add("persistence")
     unknown = disabled - {
         "compaction",
         "stagnation",
@@ -365,7 +378,7 @@ def _configure_harness_run(
             prepared.hooks.append(_ResourceBudgetStopHook(budget))
     if config.compact_service is None:
         prepared.compact_service = resolved.config.compact_service
-    disabled = set(config.disabled_defaults)
+    disabled = set(resolved.config.disabled_defaults)
     if callable(getattr(tools, "set_resources", None)):
         resources = tools.resources
         prepared.resources = resources
@@ -376,7 +389,7 @@ def _configure_harness_run(
     if config.checkpoint_dir is not None:
         prepared.checkpoint_factory = FileCheckpointStore
     if (
-        config.harness_profile != "minimal"
+        resolved.config.harness_profile != "minimal"
         and "persistence" not in disabled
         and prepared.resources is not None
     ):

@@ -2462,7 +2462,11 @@ class ProvenanceSink:
         capture_context: bool = True,
         metadata: dict[str, Any] | None = None,
         compact_blobs: bool = False,
+        enabled: bool | None = None,
     ) -> None:
+        from looplet.harness import is_persistence_disabled
+
+        self._enabled = (not is_persistence_disabled()) if enabled is None else bool(enabled)
         self._automatic_dir = dir is None
         self._dir = Path(dir) if dir is not None else Path(".looplet/traces") / uuid4().hex
         self._overwrite = overwrite
@@ -2470,22 +2474,26 @@ class ProvenanceSink:
         self._owns_attempts = False
         self._owns_trace_stream = False
         self._cleared_overwrite = False
-        self._check_directory()
         self._max_chars = max_chars_per_call
         self._redact = redact
         self._redact_upstream = redact_upstream
         self._capture_context = capture_context
         self._compact_blobs = compact_blobs
         self._metadata = dict(metadata or {})
-        self._blob_store = _TraceBlobStore(
-            self._dir / "blobs",
-            mirror_root=self._dir / "model-attempts" / "blobs",
-            trace_root=self._dir,
-        )
-        self._trace_stream = _TraceEventStream(
-            self._dir,
-            on_first_emit=self._on_first_stream_emit,
-        )
+        if self._enabled:
+            self._check_directory()
+            self._blob_store: _TraceBlobStore | None = _TraceBlobStore(
+                self._dir / "blobs",
+                mirror_root=self._dir / "model-attempts" / "blobs",
+                trace_root=self._dir,
+            )
+            self._trace_stream: _TraceEventStream | None = _TraceEventStream(
+                self._dir,
+                on_first_emit=self._on_first_stream_emit,
+            )
+        else:
+            self._blob_store = None
+            self._trace_stream = None
         self._recording_llm: _RecordingBase | None = None
         self._hook: TrajectoryRecorder | None = None
 
@@ -2515,6 +2523,8 @@ class ProvenanceSink:
             )
 
     def _prepare_overwrite_if_needed(self) -> None:
+        if not self._enabled or self._blob_store is None:
+            return
         if self._overwrite and not self._cleared_overwrite:
             _clear_model_attempts(self._dir / "model-attempts")
             _clear_trace_blobs_and_stream(self._dir)
@@ -2533,6 +2543,8 @@ class ProvenanceSink:
         sink inspects both generation methods. A coroutine function on
         either method selects the async wrapper, including mixed backends.
         """
+        if not self._enabled:
+            return backend
         import inspect
 
         if async_ is None:
@@ -2562,12 +2574,13 @@ class ProvenanceSink:
     def trajectory_hook(self) -> TrajectoryRecorder:
         """Create (or return the cached) :class:`TrajectoryRecorder`."""
         if self._hook is None:
-            self._prepare_overwrite_if_needed()
-            if self._overwrite:
-                self._owns_trace_stream = True
+            if self._enabled:
+                self._prepare_overwrite_if_needed()
+                if self._overwrite:
+                    self._owns_trace_stream = True
             self._hook = TrajectoryRecorder(
                 recording_llm=self._recording_llm,
-                capture_context=self._capture_context,
+                capture_context=self._capture_context if self._enabled else False,
                 redact=self._redact,
                 blob_store=self._blob_store,
                 trace_stream=self._trace_stream,
@@ -2578,6 +2591,9 @@ class ProvenanceSink:
 
     def flush(self) -> Path:
         """Write everything to disk and return the directory path."""
+        if not self._enabled:
+            self._flushed = True
+            return self._dir
         self._check_directory()
         self._prepare_overwrite_if_needed()
         if self._hook is not None:
@@ -2606,21 +2622,25 @@ class ProvenanceSink:
         self._cleared_overwrite = False
         if self._automatic_dir:
             self._dir = Path(".looplet/traces") / uuid4().hex
-            self._blob_store.reset(
-                self._dir / "blobs",
-                mirror_root=self._dir / "model-attempts" / "blobs",
-                trace_root=self._dir,
-            )
-            self._trace_stream.reset(self._dir)
+            if self._blob_store is not None:
+                self._blob_store.reset(
+                    self._dir / "blobs",
+                    mirror_root=self._dir / "model-attempts" / "blobs",
+                    trace_root=self._dir,
+                )
+            if self._trace_stream is not None:
+                self._trace_stream.reset(self._dir)
             if self._recording_llm is not None:
                 self._recording_llm._attempt_directory = self._dir / "model-attempts"
         else:
-            self._blob_store.reset(
-                self._dir / "blobs",
-                mirror_root=self._dir / "model-attempts" / "blobs",
-                trace_root=self._dir,
-            )
-            self._trace_stream.reset(self._dir)
+            if self._blob_store is not None:
+                self._blob_store.reset(
+                    self._dir / "blobs",
+                    mirror_root=self._dir / "model-attempts" / "blobs",
+                    trace_root=self._dir,
+                )
+            if self._trace_stream is not None:
+                self._trace_stream.reset(self._dir)
 
 
 # ── Verbatim tool-output provenance verification ────────────────────

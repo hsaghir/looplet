@@ -615,17 +615,19 @@ class ModelGatewayHandle:
 
     def __init__(
         self,
-        server: ModelGatewayServer,
+        server: ModelGatewayServer | None,
         socket_path: str,
-        socket_dir: str,
-        thread: threading.Thread,
+        socket_dir: str | None,
+        thread: threading.Thread | None,
         env_restore: tuple[bool, str | None] | None = None,
+        external: bool = False,
     ) -> None:
         self.server = server
         self.socket_path = socket_path
         self._socket_dir = socket_dir
         self._thread = thread
         self._env_restore = env_restore
+        self._external = external
 
     @classmethod
     def start(
@@ -637,14 +639,19 @@ class ModelGatewayHandle:
     ) -> "ModelGatewayHandle":
         """Allocate a socket, start the host server thread, export the env var.
 
-        Args:
-            backend: Optional initial LLM backend (usually ``None``; bound
-                later at run time).
-            export_env: When true (default), set ``LOOPLET_LLM_SOCKET`` in
-                ``os.environ`` so subsequently-spawned children inherit it.
-            budget: Optional shared ``ResourceBudget`` or ``SharedModelBudget``
-                enforced across gateway requests.
+        When ``LOOPLET_REUSE_EXTERNAL_LLM_SOCKET=1`` is set and
+        ``LOOPLET_LLM_SOCKET`` points to a live Unix domain socket (e.g. owned
+        by ``loop-proxy``), attach to it without spawning a duplicate server or
+        overwriting the env var.
         """
+        if os.environ.get("LOOPLET_REUSE_EXTERNAL_LLM_SOCKET", "").lower() in (
+            "1",
+            "true",
+            "yes",
+        ):
+            ext_sock = os.environ.get(LLM_SOCKET_ENV_VAR, "").strip()
+            if ext_sock and is_socket_alive(ext_sock):
+                return cls(None, ext_sock, None, None, None, external=True)
         if not hasattr(socket, "AF_UNIX"):  # pragma: no cover - non-POSIX
             raise ModelGatewayError("model gateway requires AF_UNIX sockets")
         socket_dir = tempfile.mkdtemp(prefix="looplet-llm-")
@@ -698,30 +705,38 @@ class ModelGatewayHandle:
 
     def set_backend(self, backend: Any) -> None:
         """Bind the live LLM backend the gateway exposes to its clients."""
-        self.server.set_backend(backend)
+        if self.server is not None:
+            self.server.set_backend(backend)
 
     def set_budget(self, budget: Any) -> None:
         """Bind a shared resource or model budget enforced on gateway calls."""
-        self.server.set_budget(budget)
+        if self.server is not None:
+            self.server.set_budget(budget)
 
     def bind(self, loop_context: Any) -> None:
         """Use the loop's admitted backend for tool-internal requests."""
-        self.server._loop_context = loop_context
+        if self.server is not None:
+            self.server._loop_context = loop_context
 
     def set_run_envelope(self, envelope: RunEnvelope | None) -> None:
         """Bind host correlation context to the gateway's future clients."""
         # The gateway server is shared by child clients; environment-based
         # propagation carries the envelope to newly spawned clients.
         self._run_envelope = envelope
-        self.server.set_run_envelope(envelope)
+        if self.server is not None:
+            self.server.set_run_envelope(envelope)
 
     def close(self) -> None:
-        self.server._loop_context = None
-        self.server.stop()
-        try:
-            self._thread.join(timeout=2.0)
-        except Exception:  # pragma: no cover - best effort
-            pass
+        if self._external:
+            return
+        if self.server is not None:
+            self.server._loop_context = None
+            self.server.stop()
+        if self._thread is not None:
+            try:
+                self._thread.join(timeout=2.0)
+            except Exception:  # pragma: no cover - best effort
+                pass
         # Restore the caller's env only while this handle still owns the slot.
         if self._env_restore is not None and os.environ.get(LLM_SOCKET_ENV_VAR) == self.socket_path:
             existed, previous = self._env_restore
@@ -732,6 +747,8 @@ class ModelGatewayHandle:
                 os.environ.pop(LLM_SOCKET_ENV_VAR, None)
         self._env_restore = None
         for p in (self.socket_path, self._socket_dir):
+            if not p:
+                continue
             try:
                 if os.path.isdir(p):
                     os.rmdir(p)

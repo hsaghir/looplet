@@ -191,11 +191,12 @@ class AnthropicBackend(_ConversationBackend):
         model: str = "claude-sonnet-4-6",
         default_max_tokens: int | None = None,
         api_key: str | None = None,
+        base_url: str | None = None,
         request_options: dict[str, Any] | None = None,
     ) -> None:
         self.configure_request_options(request_options)
         if client is None:
-            if api_key is None:
+            if api_key is None and base_url is None:
                 raise TypeError(
                     "AnthropicBackend requires either a client instance as the "
                     "first argument or api_key=... to auto-create one. Example:\n"
@@ -204,7 +205,10 @@ class AnthropicBackend(_ConversationBackend):
                 )
             from anthropic import Anthropic  # noqa: PLC0415
 
-            client = Anthropic(api_key=api_key)
+            kwargs: dict[str, Any] = {"api_key": api_key or "proxy-managed"}
+            if base_url:
+                kwargs["base_url"] = base_url
+            client = Anthropic(**kwargs)
         self._client = client
         self._model = model
         self._default_max_tokens = default_max_tokens
@@ -232,12 +236,14 @@ class AnthropicBackend(_ConversationBackend):
         a ``TypeError``.
         """
         api_key = os.environ.get("ANTHROPIC_API_KEY")
-        if not api_key:
+        base_url = os.environ.get("ANTHROPIC_BASE_URL")
+        if not api_key and not base_url:
             raise RuntimeError(
-                "AnthropicBackend.from_env(): ANTHROPIC_API_KEY is not set in the environment."
+                "AnthropicBackend.from_env(): ANTHROPIC_API_KEY (or ANTHROPIC_BASE_URL) is not set in the environment."
             )
         return cls(
-            api_key=api_key,
+            api_key=api_key or "proxy-managed",
+            base_url=base_url,
             model=model or os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-6"),
             default_max_tokens=default_max_tokens,
         )

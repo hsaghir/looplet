@@ -344,9 +344,16 @@ def save_eval_run(
     case: EvalCase | None = None,
     results: list[EvalResult] | None = None,
     redact: Callable[[str], str] | None = None,
+    enabled: bool | None = None,
 ) -> Path:
     """Persist one eval case's run into the canonical directory layout."""
+    if enabled is None:
+        from looplet.harness import is_persistence_disabled  # noqa: PLC0415
+
+        enabled = not is_persistence_disabled()
     root = Path(directory)
+    if not enabled:
+        return root
     root.mkdir(parents=True, exist_ok=True)
 
     src_context = context

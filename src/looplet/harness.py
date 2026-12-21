@@ -31,6 +31,7 @@ def is_persistence_disabled() -> bool:
         "yes",
     }
 
+
 _active_registries: dict[int, object] = {}
 _registry_lock = Lock()
 

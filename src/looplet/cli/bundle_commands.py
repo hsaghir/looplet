@@ -359,7 +359,10 @@ def _run_bundle(
         if payload["error"] is not None:
             print(f"  error: {payload['error']['message']}")
         if effective_trace_dir is not None:
-            print(f"  Trace: {effective_trace_dir}")
+            if effective_trace_dir.exists():
+                print(f"  Trace: {effective_trace_dir}")
+            else:
+                print("  Trace: (local persistence disabled; captured by host/LoopOS)")
     return completion_exit_code(result, require_completed=require_completed)
 
 

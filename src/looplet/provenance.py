@@ -189,7 +189,7 @@ class LLMCall:
             "duration_ms": round(self.duration_ms, 2),
             "method": self.method,
             "prompt_chars": len(self.prompt),
-            "response_chars": len(self.response) if isinstance(self.response, str) else None,
+            "response_chars": _response_char_count(self.response),
             "response_blocks": len(self.response) if isinstance(self.response, list) else None,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
@@ -201,6 +201,35 @@ class LLMCall:
             "capture": self.capture,
         }
         return d
+
+
+def _response_char_count(response: Any) -> int:
+    if isinstance(response, str):
+        return len(response)
+    if isinstance(response, list):
+        total = 0
+        for item in response:
+            if isinstance(item, str):
+                total += len(item)
+            elif isinstance(item, dict):
+                if isinstance(item.get("text"), str):
+                    total += len(item["text"])
+                elif "input" in item:
+                    try:
+                        total += len(json.dumps(item["input"], ensure_ascii=False))
+                    except Exception:
+                        total += len(str(item["input"]))
+                else:
+                    try:
+                        total += len(json.dumps(item, ensure_ascii=False))
+                    except Exception:
+                        total += len(str(item))
+            else:
+                total += len(str(item))
+        return total
+    if response is None:
+        return 0
+    return len(str(response))
 
 
 def _truncate(s: str, limit: int) -> str:
@@ -2490,10 +2519,17 @@ class ProvenanceSink:
             self._trace_stream: _TraceEventStream | None = _TraceEventStream(
                 self._dir,
                 on_first_emit=self._on_first_stream_emit,
+                local_enabled=True,
             )
         else:
             self._blob_store = None
-            self._trace_stream = None
+            from looplet._provenance_store import _loopos_sink_config
+
+            self._trace_stream = (
+                _TraceEventStream(self._dir, local_enabled=False)
+                if _loopos_sink_config() is not None
+                else None
+            )
         self._recording_llm: _RecordingBase | None = None
         self._hook: TrajectoryRecorder | None = None
 

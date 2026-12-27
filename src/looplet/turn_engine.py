@@ -33,6 +33,7 @@ from looplet._turn_drivers import (
 )
 
 if TYPE_CHECKING:
+    from looplet.checkpoint import Checkpoint
     from looplet.loop import LoopConfig
     from looplet.types import ToolCall
 
@@ -2476,9 +2477,11 @@ def run_turn_machine(
     allow_speculative = (
         config.streaming_tool_execution
         and checkpoint_store is None
+        and config.turn_checkpoint is None
         and _hooks_allow_speculative_streaming(hooks)
     )
 
+    last_turn_checkpoint = state.steps[-1].number if state.steps else 0
     while state.budget_remaining > 0 and not done:
         step_num = state.step_count + 1 + step_offset
         loop_ctx.step_num = step_num
@@ -2503,6 +2506,19 @@ def run_turn_machine(
             if turns.stop_reason is not None:
                 stop_reason = turns.stop_reason
                 break
+            boundary = state.steps[-1].number if state.steps else 0
+            if config.turn_checkpoint is not None and boundary > last_turn_checkpoint:
+                if not turns.data.get("pending_model_call"):
+
+                    def capture_boundary() -> Checkpoint:
+                        checkpoint = turns.capture(
+                            loop_ctx, checkpoint_state, include_tool_results=False
+                        )
+                        return replace(checkpoint, tool_results_store=tools.snapshot_results())
+
+                    publish = config.turn_checkpoint
+                    yield _SaveCheckpoint(lambda: publish(boundary, capture_boundary))
+                last_turn_checkpoint = boundary
             turns.begin_turn()
 
         want_compact = False

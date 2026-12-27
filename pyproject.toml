@@ -78,12 +78,6 @@ packages = ["src/looplet"]
 "examples/regression_demo/before_publish_report.py" = "looplet/_bundled/regression_demo/before_publish_report.py"
 "examples/regression_demo/report_agent.cartridge" = "looplet/_bundled/regression_demo/report_agent.cartridge"
 "tests/conformance/fixtures" = "looplet/_bundled/conformance"
-"tests/fixtures/coder_skill_bundle/SKILL.md" = "tests/fixtures/coder_skill_bundle/SKILL.md"
-"tests/fixtures/coder_skill_bundle/__init__.py" = "tests/fixtures/coder_skill_bundle/__init__.py"
-"tests/fixtures/coder_skill_bundle/looplet.py" = "tests/fixtures/coder_skill_bundle/looplet.py"
-"tests/fixtures/coder_skill_bundle/tools.py" = "tests/fixtures/coder_skill_bundle/tools.py"
-"tests/fixtures/coder_skill_bundle/hooks.py" = "tests/fixtures/coder_skill_bundle/hooks.py"
-"tests/fixtures/coder_skill_bundle/wiring.py" = "tests/fixtures/coder_skill_bundle/wiring.py"
 
 [tool.hatch.build.targets.sdist]
 include = [

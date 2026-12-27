@@ -244,10 +244,8 @@ def test_portable_coder_is_in_both_distribution_formats() -> None:
     source = "examples/coder_portable.cartridge"
     assert wheel_files[source] == "looplet/_bundled/coder_portable.cartridge"
     assert source in sdist_files
-    assert (
-        wheel_files["tests/fixtures/coder_skill_bundle/__init__.py"]
-        == "tests/fixtures/coder_skill_bundle/__init__.py"
-    )
+    assert "tests/fixtures/coder_skill_bundle/__init__.py" not in wheel_files
+    assert "tests" in sdist_files
 
 
 def test_regression_proof_is_in_both_distribution_formats() -> None:

@@ -853,13 +853,17 @@ def cmd_replay(args: argparse.Namespace) -> int:
             task=str(task.get("goal", "Replay captured task")),
             project_root=workspace,
             max_steps=replay_max_steps,
-            trace_dir=None,
-            no_trace=False,
+            trace_dir=getattr(args, "trace_dir", None),
+            no_trace=bool(getattr(args, "no_trace", False)),
             json=args.json,
             quiet=args.quiet,
             pretty=False,
             require_completed=args.require_completed,
-            parent_trace=trace if (trace / "trajectory.json").is_file() else None,
+            parent_trace=(
+                trace
+                if not getattr(args, "no_trace", False) and (trace / "trajectory.json").is_file()
+                else None
+            ),
             scripted_response=None,
         )
         return _run_cartridge(
@@ -1001,6 +1005,17 @@ def add_subparsers(sub: "argparse._SubParsersAction") -> None:
     )
     replay_p.add_argument("--quiet", action="store_true", help="Suppress per-step output")
     replay_p.add_argument("--json", action="store_true", help="Emit the shared completion object")
+    replay_p.add_argument(
+        "--no-trace",
+        action="store_true",
+        help="Do not write a new .looplet/traces/ directory inside the replay workspace",
+    )
+    replay_p.add_argument(
+        "--trace-dir",
+        type=Path,
+        default=None,
+        help="Write replay provenance trace here instead of inside the replay workspace",
+    )
     add_completion_options(replay_p)
     replay_p.set_defaults(_handler=cmd_replay)
 

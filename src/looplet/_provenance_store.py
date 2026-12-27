@@ -531,8 +531,59 @@ class _TraceBlobStore:
             self._single_memos.clear()
 
 
+def _loopos_sink_config() -> tuple[str, str, str, str | None, str | None] | None:
+    """Return ``(url, tenant_id, run_id, api_key, cap_token)`` when attached to LoopOS."""
+    url = os.environ.get("LOOPOS_URL", "").strip().rstrip("/")
+    run_id = os.environ.get("LOOPOS_RUN_ID", "").strip()
+    if not url or not run_id:
+        return None
+    tenant_id = os.environ.get("LOOPOS_TENANT_ID", "local").strip() or "local"
+    api_key = os.environ.get("LOOPOS_API_KEY", "").strip() or None
+    cap_token = os.environ.get("LOOPOS_CAPABILITY_TOKEN", "").strip() or None
+    return url, tenant_id, run_id, api_key, cap_token
+
+
+def _emit_to_loopos(kind: str, payload: dict[str, Any], step_num: int | None = None) -> bool:
+    """Best-effort publish of one semantic Looplet event to LoopOS ``trace.append``."""
+    cfg = _loopos_sink_config()
+    if cfg is None:
+        return False
+    import urllib.request
+
+    url, tenant_id, run_id, api_key, cap_token = cfg
+    args: dict[str, Any] = {
+        "run_id": run_id,
+        "kind": f"looplet.{kind}",
+        "role": "runtime",
+        "data": payload,
+    }
+    if isinstance(step_num, int):
+        args["step_num"] = step_num
+    body = json.dumps(
+        {"syscall": "trace.append", "args": args},
+        ensure_ascii=True,
+        default=str,
+    ).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    if cap_token:
+        headers["X-Looplet-Capability"] = cap_token
+    req = urllib.request.Request(
+        f"{url}/v1/syscalls/invoke?tenant_id={tenant_id}",
+        data=body,
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2.0):
+            return True
+    except Exception:
+        return False
+
+
 class _TraceEventStream:
-    """Live append-only JSONL stream at ``<trace_dir>/trace.jsonl``."""
+    """Live append-only JSONL stream at ``<trace_dir>/trace.jsonl`` (and optional LoopOS sink)."""
 
     def __init__(
         self,
@@ -540,10 +591,12 @@ class _TraceEventStream:
         *,
         run_id: str | None = None,
         on_first_emit: Callable[[], None] | None = None,
+        local_enabled: bool = True,
     ) -> None:
         self.trace_dir = trace_dir
         self.run_id = run_id or uuid4().hex[:12]
         self._on_first_emit = on_first_emit
+        self._local_enabled = local_enabled
         self._lock = Lock()
         self._seq = 0
         self._handle: Any = None
@@ -610,6 +663,11 @@ class _TraceEventStream:
                     )
                     + "\n"
                 )
+            if not self._local_enabled:
+                self._seq += 1
+                step_num = payload.get("step_num") if isinstance(payload, dict) else None
+                _emit_to_loopos(kind, payload, step_num=step_num if isinstance(step_num, int) else None)
+                return seq
             if self._handle is None:
                 self._prepare_first_emit_unlocked()
                 root = _ensure_private_dir(self.trace_dir)

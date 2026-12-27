@@ -207,7 +207,23 @@ def _render_show(trace_dir: Path, *, json_output: bool = False) -> int:
     term_glyph = {"done": "✓", "error": "✗"}.get(term, "·")
     step_count = traj.get("step_count", len(traj.get("steps", [])))
     llm_count = traj.get("llm_call_count", len(calls))
-    total_ms = sum(s.get("duration_ms") or 0 for s in traj.get("steps", []))
+    total_ms = 0.0
+    started_at = traj.get("started_at")
+    finished_at = traj.get("finished_at") or traj.get("ended_at")
+    if isinstance(started_at, (int, float)) and isinstance(finished_at, (int, float)) and finished_at >= started_at:
+        total_ms = (finished_at - started_at) * 1000.0
+    else:
+        steps = traj.get("steps", [])
+        spans: list[tuple[float, float]] = []
+        for s in steps:
+            ts = s.get("timestamp")
+            dur = s.get("duration_ms")
+            if isinstance(ts, (int, float)) and isinstance(dur, (int, float)) and dur >= 0:
+                spans.append((float(ts), float(ts) + float(dur) / 1000.0))
+        if spans:
+            total_ms = (max(end for _, end in spans) - min(start for start, _ in spans)) * 1000.0
+        else:
+            total_ms = sum(s.get("duration_ms") or 0 for s in steps)
     if total_ms == 0 and calls:
         total_ms = sum(c.get("duration_ms") or 0 for c in calls)
 
@@ -247,13 +263,21 @@ def _render_show(trace_dir: Path, *, json_output: bool = False) -> int:
     if calls:
         total_prompt = sum(c.get("prompt_chars") or 0 for c in calls)
         total_resp = sum(c.get("response_chars") or 0 for c in calls)
+        total_blocks = sum(c.get("response_blocks") or 0 for c in calls)
         errors = sum(1 for c in calls if c.get("error"))
         print()
-        print(
-            f"LLM: {len(calls)} calls, "
-            f"{total_prompt:,} in / {total_resp:,} out chars, "
-            f"{errors} errors"
-        )
+        if total_resp == 0 and total_blocks > 0:
+            print(
+                f"LLM: {len(calls)} calls, "
+                f"{total_prompt:,} in chars / {total_blocks} out blocks, "
+                f"{errors} errors"
+            )
+        else:
+            print(
+                f"LLM: {len(calls)} calls, "
+                f"{total_prompt:,} in / {total_resp:,} out chars, "
+                f"{errors} errors"
+            )
 
     modes = traj.get("failure_modes") or []
     if modes:
@@ -653,6 +677,30 @@ def _render_inspect(
             file=sys.stderr,
         )
         return 1
+    if path.name == "looplet.toml" and path.is_file():
+        import tomllib  # noqa: PLC0415
+
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            print(f"error: invalid looplet.toml at {path}: {exc}", file=sys.stderr)
+            return 1
+        agent_cfg = data.get("agent") if isinstance(data.get("agent"), dict) else {}
+        if json_output:
+            print(json.dumps({"manifest": str(path), "format": "looplet.toml", "data": data}, indent=2))
+        else:
+            name = agent_cfg.get("name", data.get("name", path.parent.name))
+            version = agent_cfg.get("version", data.get("version", "0.0.0"))
+            print(f"{name} v{version} (looplet.toml)")
+            if agent_cfg.get("model"):
+                print(f"  model: {agent_cfg['model']}")
+            if agent_cfg.get("wire_api"):
+                print(f"  wire_api: {agent_cfg['wire_api']}")
+            if agent_cfg.get("source"):
+                print(f"  source: {agent_cfg['source']}")
+            if agent_cfg.get("timeout_s") is not None:
+                print(f"  timeout_s: {agent_cfg['timeout_s']}")
+        return 0
     if path.name in {"cartridge.json", "workspace.json"}:
         path = path.parent
     if (path / "cartridge.json").is_file():

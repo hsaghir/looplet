@@ -53,7 +53,7 @@ def _endpoint_check(backend: Any) -> dict[str, str] | None:
         ):
             variables = ("OPENAI_BASE_URL",)
         else:
-            variables = ("COPILOT_PROXY_URL", "LOOPLET_TAX_LLM_BASE_URL", "OPENAI_BASE_URL")
+            variables = ("COPILOT_PROXY_URL", "OPENAI_BASE_URL")
     for variable in variables:
         configured = os.environ.get(variable)
         if not configured:

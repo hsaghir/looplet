@@ -128,6 +128,34 @@ def test_model_gateway_reuses_external_live_socket(monkeypatch, tmp_path: Path) 
         srv.close()
 
 
+def test_model_gateway_ignores_missing_or_dead_external_socket(monkeypatch, tmp_path: Path) -> None:
+    missing_sock = tmp_path / "missing.sock"
+    monkeypatch.setenv("LOOPLET_LLM_SOCKET", str(missing_sock))
+    monkeypatch.setenv("LOOPLET_REUSE_EXTERNAL_LLM_SOCKET", "1")
+    handle = ModelGatewayHandle.start(backend=_DummyLLM(), export_env=False)
+    try:
+        assert handle._external is False
+        assert handle.socket_path != str(missing_sock)
+        assert handle.server is not None
+    finally:
+        handle.close()
+
+    # Stale socket file with no listener must also not be treated as live.
+    stale_sock = tmp_path / "stale.sock"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(stale_sock))
+    srv.close()
+    assert stale_sock.exists()
+    monkeypatch.setenv("LOOPLET_LLM_SOCKET", str(stale_sock))
+    handle2 = ModelGatewayHandle.start(backend=_DummyLLM(), export_env=False)
+    try:
+        assert handle2._external is False
+        assert handle2.socket_path != str(stale_sock)
+        assert handle2.server is not None
+    finally:
+        handle2.close()
+
+
 def test_save_eval_run_respects_persistence_toggle(monkeypatch, tmp_path: Path) -> None:
     from looplet._eval.io import save_eval_run
     from looplet.evals import EvalContext

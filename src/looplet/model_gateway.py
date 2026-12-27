@@ -80,7 +80,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from looplet._jsonl_ipc import JsonlLineReader, is_socket_alive
+from looplet._jsonl_ipc import JsonlLineReader, is_socket_alive, is_unix_socket_listening
 from looplet._jsonl_ipc import send_jsonl_line as _send_line
 from looplet.protocol_context import remaining_deadline
 from looplet.types import RunEnvelope
@@ -650,7 +650,7 @@ class ModelGatewayHandle:
             "yes",
         ):
             ext_sock = os.environ.get(LLM_SOCKET_ENV_VAR, "").strip()
-            if ext_sock and is_socket_alive(ext_sock):
+            if ext_sock and is_unix_socket_listening(ext_sock):
                 return cls(None, ext_sock, None, None, None, external=True)
         if not hasattr(socket, "AF_UNIX"):  # pragma: no cover - non-POSIX
             raise ModelGatewayError("model gateway requires AF_UNIX sockets")

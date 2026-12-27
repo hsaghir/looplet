@@ -183,3 +183,29 @@ def test_save_eval_run_respects_persistence_toggle(monkeypatch, tmp_path: Path) 
     explicit_dir = tmp_path / "eval_explicit"
     save_eval_run(explicit_dir, context=ctx, enabled=True)
     assert (explicit_dir / "trajectory.json").is_file()
+
+
+def test_public_contract_exports_and_disable_persistence_checkpoint_dir(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from looplet.cartridge import cartridge_hash, dump_yaml, load_yaml
+    from looplet.harness import _configure_harness_run, _HarnessRun, resolve_harness
+    from looplet.lep import LEPHookAdapter
+    from looplet.loop import LoopConfig
+
+    assert callable(cartridge_hash)
+    assert callable(load_yaml)
+    assert callable(dump_yaml)
+    assert callable(getattr(LEPHookAdapter, "evaluate_slot", None))
+    assert (
+        resolve_harness(LoopConfig(turn_checkpoint=lambda *_: None), []).describe()[
+            "turn_checkpoint"
+        ]
+        is True
+    )
+    assert resolve_harness(LoopConfig(), []).describe()["turn_checkpoint"] is False
+
+    monkeypatch.setenv("LOOPLET_DISABLE_PERSISTENCE", "1")
+    cfg = LoopConfig(checkpoint_dir=str(tmp_path / "ckpts"))
+    prepared = _configure_harness_run(_HarnessRun(cfg, [], _DummyLLM(), {}, None), None)
+    assert prepared.checkpoint_factory is None

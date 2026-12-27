@@ -74,7 +74,10 @@ __all__ = [
     "CartridgePortabilityReport",
     "ComponentReport",
     "analyse_cartridge",
+    "cartridge_hash",
+    "dump_yaml",
     "inspect_cartridge",
+    "load_yaml",
 ]
 
 logger = logging.getLogger(__name__)
@@ -86,6 +89,7 @@ logger = logging.getLogger(__name__)
 # be re-exported here for back-compat; they had zero out-of-package
 # callers as of round-2 cleanup and are now imported from their
 # defining module directly when needed.
+from looplet.cartridge._hash import cartridge_hash  # noqa: E402
 from looplet.cartridge._imports import _import_module_from_path  # noqa: E402, F401
 from looplet.cartridge._inspection import inspect_cartridge  # noqa: E402
 from looplet.cartridge._layout import (  # noqa: E402, F401
@@ -119,7 +123,13 @@ from looplet.cartridge._serialise import preset_to_cartridge  # noqa: E402
 # parser is a deliberately minimal stdlib-only subset; full PyYAML
 # would be overkill. Re-imported here so existing callers can still
 # use ``looplet.cartridge._load_yaml``.
-from looplet.cartridge._yaml import _dump_yaml, _load_yaml  # noqa: E402, F401
+from looplet.cartridge._yaml import (  # noqa: E402, F401
+    _dump_yaml,
+    _load_yaml,
+)
+
+load_yaml = _load_yaml
+dump_yaml = _dump_yaml
 
 # Whole-cartridge portability report (static analyser).
 from looplet.cartridge.hot_reload import (  # noqa: E402

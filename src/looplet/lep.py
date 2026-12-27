@@ -337,6 +337,10 @@ class LEPHookAdapter:
             return HookDecision(block="policy server unavailable")
         return None
 
+    def evaluate_slot(self, slot: str, *args: Any, **kwargs: Any) -> Any:
+        """Public entry point evaluating a hook slot and returning its HookDecision."""
+        return self._invoke_hook_return(slot, *args, **kwargs)
+
     def _invoke_hook_return(self, slot: str, *args: Any, **kwargs: Any) -> Any:
         """Return the complete effect to the loop; direct methods stay legacy."""
         method = getattr(self, slot)

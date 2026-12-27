@@ -210,7 +210,11 @@ def _render_show(trace_dir: Path, *, json_output: bool = False) -> int:
     total_ms = 0.0
     started_at = traj.get("started_at")
     finished_at = traj.get("finished_at") or traj.get("ended_at")
-    if isinstance(started_at, (int, float)) and isinstance(finished_at, (int, float)) and finished_at >= started_at:
+    if (
+        isinstance(started_at, (int, float))
+        and isinstance(finished_at, (int, float))
+        and finished_at >= started_at
+    ):
         total_ms = (finished_at - started_at) * 1000.0
     else:
         steps = traj.get("steps", [])
@@ -687,19 +691,49 @@ def _render_inspect(
             return 1
         agent_cfg = data.get("agent") if isinstance(data.get("agent"), dict) else {}
         if json_output:
-            print(json.dumps({"manifest": str(path), "format": "looplet.toml", "data": data}, indent=2))
+            print(
+                json.dumps(
+                    {"manifest": str(path), "format": "looplet.toml", "data": data}, indent=2
+                )
+            )
         else:
             name = agent_cfg.get("name", data.get("name", path.parent.name))
             version = agent_cfg.get("version", data.get("version", "0.0.0"))
             print(f"{name} v{version} (looplet.toml)")
-            if agent_cfg.get("model"):
-                print(f"  model: {agent_cfg['model']}")
-            if agent_cfg.get("wire_api"):
-                print(f"  wire_api: {agent_cfg['wire_api']}")
-            if agent_cfg.get("source"):
-                print(f"  source: {agent_cfg['source']}")
-            if agent_cfg.get("timeout_s") is not None:
-                print(f"  timeout_s: {agent_cfg['timeout_s']}")
+            for field in (
+                "model",
+                "wire_api",
+                "reasoning_effort",
+                "source",
+                "timeout_s",
+                "max_steps",
+                "max_model_calls",
+            ):
+                if agent_cfg.get(field) is not None:
+                    print(f"  {field}: {agent_cfg[field]}")
+            req_tools = agent_cfg.get("required_tools")
+            if isinstance(req_tools, list) and req_tools:
+                print(f"  tools ({len(req_tools)}): {', '.join(str(t) for t in req_tools)}")
+            req_hooks = agent_cfg.get("required_hooks")
+            if isinstance(req_hooks, list) and req_hooks:
+                print(f"  hooks ({len(req_hooks)}): {', '.join(str(h) for h in req_hooks)}")
+            endpoints = data.get("endpoints")
+            if isinstance(endpoints, dict) and endpoints:
+                print(f"  endpoints ({len(endpoints)}):")
+                for ep_name, ep in endpoints.items():
+                    if isinstance(ep, dict):
+                        bits = [
+                            f"{k}={ep[k]}"
+                            for k in ("model", "wire_api", "reasoning_effort", "base_url")
+                            if ep.get(k) is not None
+                        ]
+                        print(f"    - {ep_name}: {', '.join(bits)}")
+            policy = data.get("policy")
+            if isinstance(policy, dict) and policy:
+                eff = policy.get("default_effect", "?")
+                rules = policy.get("rules")
+                rc = len(rules) if isinstance(rules, list) else 0
+                print(f"  policy: default_effect={eff} ({rc} rules)")
         return 0
     if path.name in {"cartridge.json", "workspace.json"}:
         path = path.parent

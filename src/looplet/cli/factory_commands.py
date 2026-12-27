@@ -662,9 +662,19 @@ def _run_cartridge(
         print(final_summary)
     elif final_data is not None:
         print(_bold("result:"))
-        print(json.dumps(final_data, indent=2, default=str)[:2000])
+        rendered = json.dumps(final_data, indent=2, default=str)
+        if len(rendered) > 4000:
+            print(
+                rendered[:4000]
+                + f"\n... (truncated {len(rendered) - 4000} chars; pass --json for full output)"
+            )
+        else:
+            print(rendered)
     if saved_trace_dir is not None:
-        print(f"\n  Trace: {saved_trace_dir}")
+        if saved_trace_dir.exists():
+            print(f"\n  Trace: {saved_trace_dir}")
+        else:
+            print("\n  Trace: (local persistence disabled; captured by host/LoopOS)")
         grade_source = (
             getattr(args, "evals", None) if factory_ref is not None else workspace_path / "evals"
         )

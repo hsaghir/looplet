@@ -666,7 +666,9 @@ class _TraceEventStream:
             if not self._local_enabled:
                 self._seq += 1
                 step_num = payload.get("step_num") if isinstance(payload, dict) else None
-                _emit_to_loopos(kind, payload, step_num=step_num if isinstance(step_num, int) else None)
+                _emit_to_loopos(
+                    kind, payload, step_num=step_num if isinstance(step_num, int) else None
+                )
                 return seq
             if self._handle is None:
                 self._prepare_first_emit_unlocked()

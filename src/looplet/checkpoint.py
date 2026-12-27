@@ -33,12 +33,10 @@ if TYPE_CHECKING:
     from looplet.session import SessionLog
     from looplet.types import AgentState, LLMBackend, ToolCall, ToolResult
 
+from looplet._checkpoint_storage import _reject_constant
+
 logger = logging.getLogger(__name__)
 _DOCUMENT_SCHEMA = "looplet.checkpoint-documents.v1"
-
-
-def _reject_constant(value: str) -> Any:
-    raise ValueError(f"non-finite checkpoint value: {value}")
 
 
 def _clone_json_safe(value: Any) -> Any:

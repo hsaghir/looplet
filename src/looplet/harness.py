@@ -66,6 +66,7 @@ class ResolvedHarness:
             "max_tokens": self.config.max_tokens,
             "max_turn_continuations": self.config.max_turn_continuations,
             "typed_history": self.config.uses_typed_history,
+            "turn_checkpoint": self.config.turn_checkpoint is not None,
             "max_model_calls": self.config.max_model_calls,
             "max_tool_calls": next(
                 (hook.max_calls for hook in self.hooks if isinstance(hook, ToolCallBudgetHook)),
@@ -387,7 +388,7 @@ def _configure_harness_run(
         if isinstance(store, _AutomaticResultStore) and store._owner is tools:
             resources.pop("tool_result_store")
             prepared.resources_changed = True
-    if config.checkpoint_dir is not None:
+    if config.checkpoint_dir is not None and "persistence" not in disabled:
         prepared.checkpoint_factory = FileCheckpointStore
     if (
         resolved.config.harness_profile != "minimal"

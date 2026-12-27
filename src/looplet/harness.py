@@ -388,7 +388,7 @@ def _configure_harness_run(
         if isinstance(store, _AutomaticResultStore) and store._owner is tools:
             resources.pop("tool_result_store")
             prepared.resources_changed = True
-    if config.checkpoint_dir is not None and "persistence" not in disabled:
+    if config.checkpoint_dir is not None and not is_persistence_disabled():
         prepared.checkpoint_factory = FileCheckpointStore
     if (
         resolved.config.harness_profile != "minimal"

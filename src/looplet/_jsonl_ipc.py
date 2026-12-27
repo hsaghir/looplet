@@ -14,6 +14,24 @@ def send_jsonl_line(sock: socket.socket, obj: dict[str, Any]) -> None:
     sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
 
 
+def is_unix_socket_listening(path: str, timeout: float = 0.5) -> bool:
+    """Return ``True`` only if ``path`` accepts an AF_UNIX stream connection."""
+    if not path or not hasattr(socket, "AF_UNIX"):
+        return False
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(timeout)
+    try:
+        probe.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            probe.close()
+        except OSError:
+            pass
+
+
 def is_socket_alive(sock: Any) -> bool:
     """Zero-wait liveness probe before writing to a reused socket.
 

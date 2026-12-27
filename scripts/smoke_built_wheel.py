@@ -341,8 +341,6 @@ def _smoke_cli_workflow(coder_bundle_path: Path) -> None:
         "ANTHROPIC_MODEL",
         "COPILOT_PROXY_URL",
         "COPILOT_PROXY_KEY",
-        "LOOPLET_TAX_LLM_BASE_URL",
-        "LOOPLET_TAX_LLM_API_KEY",
     ):
         environment.pop(name, None)
 

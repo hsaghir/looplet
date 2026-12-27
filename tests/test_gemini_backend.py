@@ -60,8 +60,6 @@ def test_gemini_from_env_and_make_backend(monkeypatch: pytest.MonkeyPatch) -> No
         "GEMINI_MODEL",
         "COPILOT_PROXY_URL",
         "COPILOT_PROXY_KEY",
-        "LOOPLET_TAX_LLM_BASE_URL",
-        "LOOPLET_TAX_LLM_API_KEY",
     ):
         monkeypatch.delenv(var, raising=False)
 

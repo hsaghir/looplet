@@ -205,14 +205,14 @@ def make_backend(
     # OpenAI-compatible proxy (Copilot proxy / local endpoint)
     # Any host with these set drives over RPC
     # with no glue, no provider= needed.
-    base = os.environ.get("COPILOT_PROXY_URL") or os.environ.get("LOOPLET_TAX_LLM_BASE_URL")
-    key = os.environ.get("COPILOT_PROXY_KEY") or os.environ.get("LOOPLET_TAX_LLM_API_KEY")
+    base = os.environ.get("COPILOT_PROXY_URL")
+    key = os.environ.get("COPILOT_PROXY_KEY")
     if prov in ("copilot", "proxy") or base or key:
         return configured(
             OpenAIBackend(
                 base_url=base,
                 api_key=key,
-                model=model or os.environ.get("LOOPLET_TAX_LLM_MODEL") or "gpt-4o",
+                model=model or "gpt-4o",
             )
         )
     # Keyless fallback (opt-in): a deterministic mock so the RPC path is runnable

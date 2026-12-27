@@ -128,6 +128,26 @@ _PROMPT_TOO_LONG_MARKERS = (
 )
 
 
+_NON_RETRYABLE_AUTH_EGRESS_MARKERS = (
+    "egress denied",
+    "invalid_api_key",
+    "incorrect api key",
+    "authentication_error",
+    "permission_denied",
+    "error code: 401",
+    "error code: 403",
+)
+
+
+def _is_non_retryable_http_error(error: Exception) -> bool:
+    """Check if an LLM error is a deterministic auth, permission, or egress denial."""
+    status = getattr(error, "status_code", None)
+    if status in (401, 403):
+        return True
+    msg = str(error).lower()
+    return any(marker in msg for marker in _NON_RETRYABLE_AUTH_EGRESS_MARKERS)
+
+
 def _is_prompt_too_long(error: Exception) -> bool:
     """Check if an LLM error indicates the prompt exceeded context window."""
     msg = str(error).lower()
@@ -418,6 +438,7 @@ def _is_terminal_llm_error(error: Exception) -> bool:
         isinstance(error, (TerminalLLMError, NativeToolUnsupportedError))
         or type(error).__name__ == "ChildRunLimitExceeded"
         or _is_prompt_too_long(error)
+        or _is_non_retryable_http_error(error)
         or type(error).__name__ == "LLMResponsesExhausted"
     )
 

@@ -134,6 +134,35 @@ __all__ = [
 ]
 
 
+def _infer_provider_from_model(model: str | None) -> str | None:
+    if not model:
+        return None
+    ml = model.strip().lower()
+    if ml.startswith(("gpt-", "o1", "o3", "o4", "chatgpt-", "codex")):
+        return "openai"
+    if ml.startswith("claude-"):
+        return "anthropic"
+    if ml.startswith("gemini-"):
+        return "gemini"
+    return None
+
+
+def _provider_sdk_available(provider_name: str) -> bool:
+    import importlib.util  # noqa: PLC0415
+
+    module_name = {
+        "openai": "openai",
+        "anthropic": "anthropic",
+        "gemini": "google.genai",
+    }.get(provider_name)
+    if module_name is None:
+        return True
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
+
+
 def make_backend(
     *,
     provider: str | None = None,
@@ -149,8 +178,10 @@ def make_backend(
          "kwargs": {"model": "claude-sonnet-4-6"}}
 
     ``provider`` selects the adapter; when omitted it is read from
-    ``LOOPLET_PROVIDER`` and finally auto-detected from whichever API key is
-    present (``ANTHROPIC_API_KEY`` → anthropic, ``OPENAI_API_KEY`` → openai).
+    ``LOOPLET_PROVIDER``, inferred from ``model`` when it matches a configured
+    provider, and finally auto-detected from whichever configured API key/URL
+    has an installed SDK (``ANTHROPIC_API_KEY`` → anthropic,
+    ``OPENAI_API_KEY`` → openai, ``GEMINI_API_KEY`` → gemini).
     ``model`` overrides the provider's env/default model.
     ``request_options`` explicitly binds adapter-specific SDK fields. Cartridge
     model metadata remains nonbinding unless the host supplies these options.
@@ -169,31 +200,37 @@ def make_backend(
             configure(request_options)
         return backend
 
+    explicit_prov = (provider or os.environ.get("LOOPLET_PROVIDER") or "").strip().lower()
     has_anthropic = bool(
         os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_BASE_URL")
     )
     has_openai = bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_BASE_URL"))
     has_gemini = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
-    if (
-        not (provider or os.environ.get("LOOPLET_PROVIDER"))
-        and (int(has_anthropic) + int(has_openai) + int(has_gemini)) > 1
-    ):
-        import warnings
+    configured_map = {
+        "anthropic": has_anthropic,
+        "openai": has_openai,
+        "gemini": has_gemini,
+    }
+    configured_providers = [name for name, active in configured_map.items() if active]
 
-        warnings.warn(
-            "Multiple providers are configured. Selecting the first configured provider by default. "
-            "Set LOOPLET_PROVIDER=openai, anthropic, or gemini to choose explicitly.",
-            ProviderSelectionWarning,
-            stacklevel=2,
-        )
+    inferred = _infer_provider_from_model(model)
+    if explicit_prov:
+        prov = explicit_prov
+    elif inferred and configured_map.get(inferred):
+        prov = inferred
+    else:
+        available_providers = [p for p in configured_providers if _provider_sdk_available(p)]
+        candidates = available_providers or configured_providers
+        if len(candidates) > 1:
+            import warnings
 
-    prov = (
-        provider
-        or os.environ.get("LOOPLET_PROVIDER")
-        or ("anthropic" if has_anthropic else "")
-        or ("openai" if has_openai else "")
-        or ("gemini" if has_gemini else "")
-    ).lower()
+            warnings.warn(
+                "Multiple providers are configured. Selecting the first configured provider by "
+                "default. Set LOOPLET_PROVIDER=openai, anthropic, or gemini to choose explicitly.",
+                ProviderSelectionWarning,
+                stacklevel=2,
+            )
+        prov = candidates[0] if candidates else ""
     if prov in ("anthropic", "claude"):
         return configured(AnthropicBackend.from_env(model=model))
     if prov in ("openai", "oai"):

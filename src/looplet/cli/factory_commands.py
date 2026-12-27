@@ -411,6 +411,10 @@ def _run_cartridge(
     if not getattr(args, "no_trace", False):
         effective_trace_dir = getattr(args, "trace_dir", None)
         if effective_trace_dir is None:
+            env_out = os.environ.get("LOOPOS_RUN_OUTPUT_DIR", "").strip()
+            if env_out:
+                effective_trace_dir = Path(env_out).expanduser() / "trace"
+        if effective_trace_dir is None:
             cartridge_name = (
                 factory_ref.split(":", 1)[1]
                 if factory_ref is not None

@@ -608,7 +608,9 @@ def main() -> int:
     finally:
         portable_preset.close()
 
-    coder_bundle_path = package_root.parent / "tests" / "fixtures" / "coder_skill_bundle"
+    coder_bundle_path = (
+        Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "coder_skill_bundle"
+    )
     coder_bundle = load_skill_bundle(coder_bundle_path)
     assert coder_bundle.skill.name == "coder"
     assert coder_bundle.card.name == "coder"

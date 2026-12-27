@@ -609,6 +609,11 @@ class LoopConfig:
     max_model_calls: int | None = field(default=None, kw_only=True)
     """Maximum backend invocations, including recovery. None preserves legacy limits."""
 
+    turn_checkpoint: Callable[[int, Callable[[], Checkpoint]], None] | None = field(
+        default=None, kw_only=True
+    )
+    """Host callback after a completed tool turn. Call the builder synchronously to capture it."""
+
     max_assistant_turns: int | None = field(default=None, kw_only=True)
     """Optional limit on consecutive assistant-only turns. No implicit default applies."""
 

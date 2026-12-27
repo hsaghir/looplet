@@ -689,7 +689,8 @@ def _render_inspect(
         except (OSError, tomllib.TOMLDecodeError) as exc:
             print(f"error: invalid looplet.toml at {path}: {exc}", file=sys.stderr)
             return 1
-        agent_cfg = data.get("agent") if isinstance(data.get("agent"), dict) else {}
+        raw_agent = data.get("agent")
+        agent_cfg: dict[str, Any] = raw_agent if isinstance(raw_agent, dict) else {}
         if json_output:
             print(
                 json.dumps(

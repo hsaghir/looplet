@@ -95,6 +95,7 @@ def run_llm_call_machine(
     """Unified Sans-I/O generator for sync and async LLM calls with retry/recovery."""
     from looplet.scaffolding import (
         LLMResult,
+        _is_non_retryable_http_error,
         _is_prompt_too_long,
         _is_terminal_llm_error,
         _native_llm_result,
@@ -291,7 +292,11 @@ def run_llm_call_machine(
                 return recovery.finish(
                     LLMResult(None, exc, native_requested=True, native_attempted=True)
                 )
-            if isinstance(exc, TerminalLLMError) or type(exc).__name__ == "ChildRunLimitExceeded":
+            if (
+                isinstance(exc, TerminalLLMError)
+                or type(exc).__name__ == "ChildRunLimitExceeded"
+                or _is_non_retryable_http_error(exc)
+            ):
                 logger.warning("Backend stopped (not retrying): %s", exc)
                 return LLMResult(
                     None,

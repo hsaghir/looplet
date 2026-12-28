@@ -378,7 +378,9 @@ def _build_gemini_client(
     location: str | None = None,
     http_options: dict[str, Any] | None = None,
 ) -> Any:
-    from google import genai  # noqa: PLC0415
+    import importlib  # noqa: PLC0415
+
+    genai: Any = importlib.import_module("google.genai")
 
     client_kwargs: dict[str, Any] = {}
     if api_key is not None:

@@ -691,10 +691,44 @@ def _render_inspect(
             return 1
         raw_agent = data.get("agent")
         agent_cfg: dict[str, Any] = raw_agent if isinstance(raw_agent, dict) else {}
+        drift: list[dict[str, Any]] = []
+        src_rel = agent_cfg.get("source")
+        if isinstance(src_rel, str) and src_rel.strip():
+            nested_manifest = path.parent / src_rel / "cartridge.json"
+            if nested_manifest.is_file():
+                try:
+                    nested = json.loads(nested_manifest.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as exc:
+                    drift.append({"field": "cartridge.json", "error": str(exc)})
+                else:
+                    if isinstance(nested, dict):
+                        for field in ("name", "version"):
+                            tv = agent_cfg.get(field)
+                            jv = nested.get(field)
+                            if tv is not None and jv is not None and tv != jv:
+                                drift.append({"field": field, "toml": tv, "cartridge_json": jv})
+                        hooks_dir = path.parent / src_rel / "hooks"
+                        req_hooks = agent_cfg.get("required_hooks")
+                        if hooks_dir.is_dir() and isinstance(req_hooks, list):
+                            actual_hooks = sorted(p.name for p in hooks_dir.iterdir() if p.is_dir())
+                            if sorted(str(h) for h in req_hooks) != actual_hooks:
+                                drift.append(
+                                    {
+                                        "field": "hooks",
+                                        "toml": sorted(str(h) for h in req_hooks),
+                                        "cartridge_dir": actual_hooks,
+                                    }
+                                )
         if json_output:
             print(
                 json.dumps(
-                    {"manifest": str(path), "format": "looplet.toml", "data": data}, indent=2
+                    {
+                        "manifest": str(path),
+                        "format": "looplet.toml",
+                        "data": data,
+                        "drift": drift,
+                    },
+                    indent=2,
                 )
             )
         else:
@@ -735,6 +769,10 @@ def _render_inspect(
                 rules = policy.get("rules")
                 rc = len(rules) if isinstance(rules, list) else 0
                 print(f"  policy: default_effect={eff} ({rc} rules)")
+            if drift:
+                print(f"  drift ({len(drift)}):")
+                for item in drift:
+                    print(f"    ! {item}")
         return 0
     if path.name in {"cartridge.json", "workspace.json"}:
         path = path.parent

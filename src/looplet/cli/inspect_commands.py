@@ -692,6 +692,7 @@ def _render_inspect(
         raw_agent = data.get("agent")
         agent_cfg: dict[str, Any] = raw_agent if isinstance(raw_agent, dict) else {}
         drift: list[dict[str, Any]] = []
+        derived_from: str | None = None
         src_rel = agent_cfg.get("source")
         if isinstance(src_rel, str) and src_rel.strip():
             nested_manifest = path.parent / src_rel / "cartridge.json"
@@ -702,11 +703,21 @@ def _render_inspect(
                     drift.append({"field": "cartridge.json", "error": str(exc)})
                 else:
                     if isinstance(nested, dict):
-                        for field in ("name", "version"):
+                        derived_from = str(nested_manifest)
+                        for field in ("name", "version", "description"):
                             tv = agent_cfg.get(field)
                             jv = nested.get(field)
-                            if tv is not None and jv is not None and tv != jv:
+                            if tv is None and jv is not None:
+                                agent_cfg[field] = jv
+                            elif (
+                                field in {"name", "version"}
+                                and tv is not None
+                                and jv is not None
+                                and tv != jv
+                            ):
                                 drift.append({"field": field, "toml": tv, "cartridge_json": jv})
+                        if agent_cfg:
+                            data["agent"] = agent_cfg
                         hooks_dir = path.parent / src_rel / "hooks"
                         req_hooks = agent_cfg.get("required_hooks")
                         if hooks_dir.is_dir() and isinstance(req_hooks, list):
@@ -725,6 +736,7 @@ def _render_inspect(
                     {
                         "manifest": str(path),
                         "format": "looplet.toml",
+                        "identity_source": derived_from or str(path),
                         "data": data,
                         "drift": drift,
                     },

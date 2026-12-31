@@ -221,7 +221,7 @@ class Conversation:
         self._serialized_total_chars: int = 28
         self._serialized_cursor: tuple[str, int, int, int] = ("", -1, -1, 0)
         self._cont_lines: list[str | None] = []
-        self._cont_cursor: tuple[str, int, int, int] = ("", -1, -1, 0)
+        self._cont_cursor: tuple[str, int, int, int, int] = ("", -1, -1, 0, -1)
         self._proj_cursor: tuple[str, int, int, int] = ("", -1, -1, 0)
         self._proj_by_call_id: dict[str, ToolResult] = {}
         self._proj_by_step_num: dict[int, ToolResult] = {}
@@ -496,7 +496,9 @@ class Conversation:
     # ── Rendering ────────────────────────────────────────────────
 
     @staticmethod
-    def _render_continuation_line(message: Message, payload_text_fn: Any) -> str | None:
+    def _render_continuation_line(
+        message: Message, payload_text_fn: Any, *, inline_limit: int
+    ) -> str | None:
         if message.tool_result is not None:
             result = message.tool_result
             payload = payload_text_fn(result, include_call_id=True)
@@ -509,11 +511,9 @@ class Conversation:
         if message.metadata.get("origin") == "host":
             return f"[HOST FEEDBACK] {message.text}"
         if message.metadata.get("origin") == "model":
-            from looplet.context_budget import get_context_inline_per_step_chars
-
             text = "\n".join(block.text for block in message.text_blocks())
             lines = [f"[ASSISTANT, NOT VERIFIED FACTS] {text}"] if text else []
-            remaining = get_context_inline_per_step_chars()
+            remaining = inline_limit
             for block in message.blocks:
                 if block.kind != "tool_use":
                     continue
@@ -537,18 +537,28 @@ class Conversation:
 
     def continuation_context(self) -> str:
         """Render logical turns without repeating generated prompts."""
+        from looplet.context_budget import get_context_inline_per_step_chars
         from looplet.result_projection import payload_text
 
         tracked = self._sync_tracked()
-        ident, gen, rev, length = self._cont_cursor
-        if ident != tracked._record_identity or gen != tracked._generation or len(tracked) < length:
+        inline_limit = get_context_inline_per_step_chars()
+        ident, gen, rev, length, cached_limit = self._cont_cursor
+        if (
+            ident != tracked._record_identity
+            or gen != tracked._generation
+            or len(tracked) < length
+            or cached_limit != inline_limit
+        ):
             self._cont_lines = [
-                self._render_continuation_line(msg, payload_text) for msg in tracked
+                self._render_continuation_line(msg, payload_text, inline_limit=inline_limit)
+                for msg in tracked
             ]
         else:
             with tracked.changes_since((gen, rev, length), len(tracked)) as (_, _, changed):
                 for pos, msg in changed:
-                    rendered = self._render_continuation_line(msg, payload_text)
+                    rendered = self._render_continuation_line(
+                        msg, payload_text, inline_limit=inline_limit
+                    )
                     if pos < len(self._cont_lines):
                         self._cont_lines[pos] = rendered
                     else:
@@ -558,6 +568,7 @@ class Conversation:
             tracked._generation,
             tracked._revision,
             len(tracked),
+            inline_limit,
         )
         return "\n".join(line for line in self._cont_lines if line is not None)
 

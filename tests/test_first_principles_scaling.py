@@ -190,6 +190,40 @@ def test_text_history_pairs_model_calls_with_results() -> None:
     assert [result["call_id"] for result in results] == ["call-east", "call-west"]
 
 
+@pytest.mark.smoke
+def test_text_history_reprojects_calls_when_inline_limit_changes() -> None:
+    from looplet.context_budget import _CONTEXT_INLINE_PER_STEP_CHARS_OVERRIDE
+
+    arguments = {"query": "sample " * 100}
+    conv = Conversation()
+    conv.append(
+        Message(
+            role=MessageRole.ASSISTANT,
+            content=[
+                ContentBlock(
+                    kind="tool_use",
+                    data={"id": "call-query", "name": "lookup", "input": arguments},
+                ),
+            ],
+            metadata={"origin": "model"},
+        )
+    )
+
+    for limit, included in ((2048, True), (256, False), (2048, True)):
+        token = _CONTEXT_INLINE_PER_STEP_CHARS_OVERRIDE.set(limit)
+        try:
+            call = json.loads(conv.continuation_context().removeprefix("[TOOL CALL] "))
+        finally:
+            _CONTEXT_INLINE_PER_STEP_CHARS_OVERRIDE.reset(token)
+        assert call["call_id"] == "call-query"
+        if included:
+            assert call["arguments"] == arguments
+            assert "arguments_omitted" not in call
+        else:
+            assert "arguments" not in call
+            assert call["arguments_omitted"] == "inline_character_limit"
+
+
 def test_conversation_incremental_projection_and_backend_translation_cache() -> None:
     conv = Conversation()
     conv.append(

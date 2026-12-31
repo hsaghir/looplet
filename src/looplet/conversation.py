@@ -499,7 +499,7 @@ class Conversation:
     def _render_continuation_line(message: Message, payload_text_fn: Any) -> str | None:
         if message.tool_result is not None:
             result = message.tool_result
-            payload = payload_text_fn(result)
+            payload = payload_text_fn(result, include_call_id=True)
             return f"[TOOL RESULT {result.tool}] {payload}"
         if (
             message.metadata.get("kind") == "compaction_boundary"
@@ -509,8 +509,28 @@ class Conversation:
         if message.metadata.get("origin") == "host":
             return f"[HOST FEEDBACK] {message.text}"
         if message.metadata.get("origin") == "model":
+            from looplet.context_budget import get_context_inline_per_step_chars
+
             text = "\n".join(block.text for block in message.text_blocks())
-            return f"[ASSISTANT, NOT VERIFIED FACTS] {text}" if text else None
+            lines = [f"[ASSISTANT, NOT VERIFIED FACTS] {text}"] if text else []
+            remaining = get_context_inline_per_step_chars()
+            for block in message.blocks:
+                if block.kind != "tool_use":
+                    continue
+                call = {"tool": block.data.get("name"), "call_id": block.data.get("id")}
+                arguments = block.data.get("input")
+                if isinstance(arguments, dict):
+                    arguments = {
+                        key: value for key, value in arguments.items() if not key.startswith("__")
+                    }
+                    encoded = json.dumps({**call, "arguments": arguments}, ensure_ascii=False)
+                    if len(encoded) <= remaining:
+                        remaining -= len(encoded)
+                        lines.append(f"[TOOL CALL] {encoded}")
+                        continue
+                    call["arguments_omitted"] = "inline_character_limit"
+                lines.append(f"[TOOL CALL] {json.dumps(call, ensure_ascii=False)}")
+            return "\n".join(lines) or None
         if message.role == MessageRole.USER:
             return f"[USER CONTEXT] {message.text}"
         return None

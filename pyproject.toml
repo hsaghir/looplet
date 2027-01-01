@@ -112,6 +112,7 @@ include = [
     "tests/fixtures/coder_skill_bundle/tools.py",
     "tests/fixtures/coder_skill_bundle/hooks.py",
     "tests/fixtures/coder_skill_bundle/wiring.py",
+    "scripts/ci_test_shards.py",
     "pyproject.toml",
 ]
 

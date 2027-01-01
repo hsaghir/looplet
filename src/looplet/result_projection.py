@@ -57,8 +57,11 @@ def result_payload(result: ToolResult) -> dict[str, Any]:
     )
 
 
-def payload_text(result: ToolResult) -> str:
-    return json.dumps(result_payload(result), ensure_ascii=False, default=str)
+def payload_text(result: ToolResult, *, include_call_id: bool = False) -> str:
+    payload = result_payload(result)
+    if include_call_id and result.call_id:
+        payload["call_id"] = result.call_id
+    return json.dumps(payload, ensure_ascii=False, default=str)
 
 
 def _refuse(result: ToolResult, error: str, limit: int) -> ToolResult:

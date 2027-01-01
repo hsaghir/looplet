@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from looplet import (
+    ContentBlock,
     Conversation,
     DefaultState,
     LoopConfig,
@@ -122,6 +123,105 @@ def test_memory_run_store_append_event_is_linear() -> None:
     loaded = store.load("run-linear")
     assert loaded is not None and len(loaded.events) == 100
     assert len(store.events("run-linear")) == 100
+
+
+@pytest.mark.smoke
+def test_text_history_pairs_model_calls_with_results() -> None:
+    from looplet.context_budget import get_context_inline_per_step_chars
+
+    conv = Conversation()
+    conv.append(
+        Message(
+            role=MessageRole.ASSISTANT,
+            content=[
+                ContentBlock(
+                    kind="tool_use",
+                    data={
+                        "id": "call-west",
+                        "name": "lookup",
+                        "input": {"region": "west", "__runtime_field": "not_for_prompt"},
+                    },
+                ),
+                ContentBlock(
+                    kind="tool_use",
+                    data={
+                        "id": "call-east",
+                        "name": "lookup",
+                        "input": {"region": "east"},
+                    },
+                ),
+                ContentBlock(
+                    kind="tool_use",
+                    data={
+                        "id": "call-large",
+                        "name": "lookup",
+                        "input": {"region": "x" * (1 + get_context_inline_per_step_chars())},
+                    },
+                ),
+            ],
+            metadata={"origin": "model"},
+        )
+    )
+    for call_id in ("call-east", "call-west"):
+        conv.append(
+            Message(
+                role=MessageRole.TOOL,
+                content="",
+                tool_result=ToolResult(tool="lookup", args_summary="", data=[], call_id=call_id),
+            )
+        )
+    lines = conv.continuation_context().splitlines()
+    calls = [
+        json.loads(line.removeprefix("[TOOL CALL] "))
+        for line in lines
+        if line.startswith("[TOOL CALL] ")
+    ]
+    results = [
+        json.loads(line.removeprefix("[TOOL RESULT lookup] "))
+        for line in lines
+        if line.startswith("[TOOL RESULT lookup] ")
+    ]
+    assert {call["call_id"]: call.get("arguments") for call in calls} == {
+        "call-west": {"region": "west"},
+        "call-east": {"region": "east"},
+        "call-large": None,
+    }
+    assert calls[-1]["arguments_omitted"] == "inline_character_limit"
+    assert [result["call_id"] for result in results] == ["call-east", "call-west"]
+
+
+@pytest.mark.smoke
+def test_text_history_reprojects_calls_when_inline_limit_changes() -> None:
+    from looplet.context_budget import _CONTEXT_INLINE_PER_STEP_CHARS_OVERRIDE
+
+    arguments = {"query": "sample " * 100}
+    conv = Conversation()
+    conv.append(
+        Message(
+            role=MessageRole.ASSISTANT,
+            content=[
+                ContentBlock(
+                    kind="tool_use",
+                    data={"id": "call-query", "name": "lookup", "input": arguments},
+                ),
+            ],
+            metadata={"origin": "model"},
+        )
+    )
+
+    for limit, included in ((2048, True), (256, False), (2048, True)):
+        token = _CONTEXT_INLINE_PER_STEP_CHARS_OVERRIDE.set(limit)
+        try:
+            call = json.loads(conv.continuation_context().removeprefix("[TOOL CALL] "))
+        finally:
+            _CONTEXT_INLINE_PER_STEP_CHARS_OVERRIDE.reset(token)
+        assert call["call_id"] == "call-query"
+        if included:
+            assert call["arguments"] == arguments
+            assert "arguments_omitted" not in call
+        else:
+            assert "arguments" not in call
+            assert call["arguments_omitted"] == "inline_character_limit"
 
 
 def test_conversation_incremental_projection_and_backend_translation_cache() -> None:

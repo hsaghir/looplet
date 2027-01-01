@@ -621,7 +621,7 @@ def test_conversation_preserves_complete_result_envelope(native_blocks, refused)
     assert restored.messages[-1].tool_result.warnings == result.warnings
     assert json.loads(
         restored.continuation_context().split("[TOOL RESULT read_tool_result] ")[1]
-    ) == result_payload(result)
+    ) == {**result_payload(result), "call_id": "observed"}
     messages = _conversation_messages(
         SimpleNamespace(
             _conversation_input={"prompt": "Task", "conversation": restored.serialize()}

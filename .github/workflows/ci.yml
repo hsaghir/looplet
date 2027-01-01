@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -38,15 +38,7 @@ jobs:
         run: uv sync --locked --all-extras
 
       - name: Run tests
-        shell: bash
-        env:
-          COLLECT_COVERAGE: ${{ matrix.python-version == '3.12' }}
-        run: |
-          args=(--tb=short --durations=30 --junitxml=pytest-results.xml)
-          if [[ "$COLLECT_COVERAGE" == "true" ]]; then
-            args+=(--cov=looplet --cov-report=term-missing --cov-report=xml)
-          fi
-          uv run pytest "${args[@]}"
+        run: uv run pytest --tb=short --durations=30 --junitxml=pytest-results.xml
 
       - name: Upload pytest results
         if: ${{ !cancelled() && hashFiles('pytest-results.xml') != '' }}
@@ -56,8 +48,169 @@ jobs:
           path: pytest-results.xml
           retention-days: 7
 
+  plan-py312:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      UV_PYTHON: '3.12'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras
+
+      - name: Read timings from the last successful master push
+        id: timings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          destination="$RUNNER_TEMP/previous-pytest"
+          if run_id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml \
+            --branch master --event push --status success --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty') && [[ -n "$run_id" ]] &&
+            gh run download "$run_id" -R "$GITHUB_REPOSITORY" \
+              --name pytest-results-py3.12 --dir "$destination" &&
+            [[ -s "$destination/pytest-results.xml" ]]; then
+            printf 'report=%s/pytest-results.xml\n' "$destination" >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice::No prior timings available. All collected tests will still run.'
+          fi
+
+      - name: Collect and balance the full suite
+        env:
+          PREVIOUS_REPORT: ${{ steps.timings.outputs.report }}
+        run: |
+          args=()
+          if [[ -n "$PREVIOUS_REPORT" ]]; then args+=(--timings "$PREVIOUS_REPORT"); fi
+          uv run --no-sync python -m scripts.ci_test_shards plan --count 4 \
+            "${args[@]}" "$RUNNER_TEMP/shard-plan"
+
+      - name: Upload the test plan
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pytest-plan-py3.12
+          path: ${{ runner.temp }}/shard-plan
+          if-no-files-found: error
+          retention-days: 7
+
+  shard-py312:
+    name: Python 3.12 shard ${{ matrix.shard }}
+    needs: plan-py312
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      UV_PYTHON: '3.12'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: pytest-plan-py3.12
+          path: ${{ runner.temp }}/shard-plan
+
+      - name: Run shard with coverage
+        id: pytest
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          results="$RUNNER_TEMP/shard-results"
+          mkdir -p "$results"
+          COVERAGE_FILE="$results/coverage" uv run --no-sync pytest \
+            --tb=short --durations=30 --junitxml="$results/pytest-results.xml" \
+            --cov=looplet --cov-report= "@$RUNNER_TEMP/shard-plan/shard-$SHARD.txt"
+
+      - name: Upload shard results
+        if: ${{ !cancelled() && (steps.pytest.outcome == 'success' || steps.pytest.outcome == 'failure') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pytest-py3.12-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard-results
+          if-no-files-found: error
+          retention-days: 7
+
+  test-py312:
+    name: test (py3.12)
+    needs: [plan-py312, shard-py312]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: '3.12'
+    steps:
+      - name: Require plan and shard success
+        env:
+          PLAN_RESULT: ${{ needs.plan-py312.result }}
+          SHARDS_RESULT: ${{ needs.shard-py312.result }}
+        run: |
+          test "$PLAN_RESULT" = success
+          test "$SHARDS_RESULT" = success
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --locked --all-extras
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: pytest-plan-py3.12
+          path: ${{ runner.temp }}/shard-plan
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: pytest-py3.12-shard-*
+          path: ${{ runner.temp }}/shard-reports
+
+      - name: Verify every test result and combine coverage
+        shell: bash
+        run: |
+          reports=()
+          coverage_parts="$RUNNER_TEMP/coverage-parts"
+          mkdir -p "$coverage_parts"
+          for index in 1 2 3 4; do
+            shard="$RUNNER_TEMP/shard-reports/pytest-py3.12-shard-$index"
+            reports+=("$shard/pytest-results.xml")
+            cp "$shard/coverage" "$coverage_parts/coverage.$index"
+          done
+          uv run --no-sync python -m scripts.ci_test_shards merge \
+            "$RUNNER_TEMP/shard-plan/plan.json" pytest-results.xml "${reports[@]}"
+          export COVERAGE_FILE="$coverage_parts/coverage"
+          uv run --no-sync coverage combine "$coverage_parts"
+          uv run --no-sync coverage xml -o coverage.xml
+
+      - name: Upload pytest results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pytest-results-py3.12
+          path: pytest-results.xml
+          retention-days: 7
+
       - name: Upload coverage artifact
-        if: matrix.python-version == '3.12'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: coverage-report
@@ -65,7 +218,6 @@ jobs:
           retention-days: 7
 
       - name: Upload coverage to Codecov
-        if: matrix.python-version == '3.12'
         uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32
         with:
           files: coverage.xml

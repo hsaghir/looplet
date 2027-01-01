@@ -565,6 +565,8 @@ def _bundle_import_context(import_roots: Iterable[Path]) -> Iterator[None]:
 
 
 def _purge_conflicting_bundle_modules(current_roots: tuple[Path, ...]) -> dict[str, ModuleType]:
+    if not _BUNDLE_IMPORT_ROOTS:
+        return {}
     removed_modules: dict[str, ModuleType] = {}
     for module_name, module in list(sys.modules.items()):
         if _is_protected_module_name(module_name):
@@ -605,13 +607,16 @@ def _purge_context_modules(
 
 def _purge_shadowed_project_modules(current_roots: tuple[Path, ...]) -> dict[str, ModuleType]:
     removed_modules: dict[str, ModuleType] = {}
+    exists_in_roots: dict[str, bool] = {}
     for module_name, module in list(sys.modules.items()):
         if _is_protected_module_name(module_name):
             continue
         top_level_name = module_name.partition(".")[0]
         if top_level_name == "looplet":
             continue
-        if not _module_exists_in_roots(top_level_name, current_roots):
+        if top_level_name not in exists_in_roots:
+            exists_in_roots[top_level_name] = _module_exists_in_roots(top_level_name, current_roots)
+        if not exists_in_roots[top_level_name]:
             continue
         if _module_is_inside_any(module, current_roots):
             continue

@@ -35,6 +35,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Repeated skill bundle loads avoid redundant module scans and file checks without changing import isolation.
 - Text history shows prior tool calls with bounded arguments. It links each call to its result by ID.
 - Added `AgentRuntime.resume_async()` for non-blocking asynchronous checkpoint resumption alongside `AgentRuntime.resume()`.
 - Upstreamed stateful Responses API support into `OpenAIResponsesBackend` and `AsyncOpenAIResponsesBackend`: `reasoning_effort` (with `reasoning.encrypted_content` capture and stateless replay injection), isolated stateless `generate()` calls (`stateless=True` or active native-tool cursor), `retry_empty_completions` bounded by `single_model_request_active()`, `supports_stateless_text_generation`, `set_request_attempt_callback()`, `new_run_backend()`, `checkpoint_state()` / `restore_checkpoint_state()`, and HTTP 500 chain recovery, plus `refusal` and `incomplete` stop-reason mapping in `_capture_response()`.

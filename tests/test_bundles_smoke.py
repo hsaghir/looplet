@@ -8,7 +8,9 @@ import os
 import shutil
 import sys
 from dataclasses import replace
+from importlib import import_module
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import patch
 
 import pytest
@@ -1001,6 +1003,28 @@ class TestSkillBundles:
         from tests.fixtures.coder_skill_bundle import _compat as restored_coder
 
         assert restored_coder is coder
+
+    def test_bundle_import_context_rechecks_new_project_modules(self, tmp_path, monkeypatch):
+        from looplet.bundles import _bundle_import_context
+
+        bundle_root = tmp_path / "bundle"
+        bundle_root.mkdir()
+        module_name = "bundle_scope_fixture"
+        original_module = ModuleType(module_name)
+        original_module.__file__ = str(tmp_path / "external" / f"{module_name}.py")
+        monkeypatch.setitem(sys.modules, module_name, original_module)
+
+        with _bundle_import_context((bundle_root,)):
+            assert import_module(module_name) is original_module
+
+        local_module = bundle_root / f"{module_name}.py"
+        local_module.write_text("FROM_BUNDLE = True\n", encoding="utf-8")
+        with _bundle_import_context((bundle_root,)):
+            loaded = import_module(module_name)
+            assert loaded is not original_module
+            assert loaded.__file__ == str(local_module)
+
+        assert sys.modules[module_name] is original_module
 
     def test_standalone_bundle_import_roots_only_include_bundle_root(self, tmp_path):
         first_bundle = tmp_path / "first"
